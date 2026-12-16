@@ -1,7 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with
-code in this repository.
+This file provides guidance to coding agents working on the yata project.
 
 ## Project Overview
 
@@ -185,13 +184,13 @@ Before committing code (especially test files), verify:
 
 ### Remembering Rules
 
-When the user asks Claude to "remember" a rule or convention, Claude must add it
-to this CLAUDE.md file in the appropriate section. This ensures project-specific
+When the user asks you to "remember" a rule or convention, add it
+to this AGENTS.md file in the appropriate section. This ensures project-specific
 knowledge persists across sessions.
 
 ## Context Restrictions
 
-**IMPORTANT**: When working on the yata project, Claude must restrict all context
+**IMPORTANT**: When working on the yata project, restrict all context
 gathering, file reads, and edits to the `libraries/prosemirror/yata/` directory
 only. Do not explore or modify files outside this folder unless explicitly
 instructed by the user.
