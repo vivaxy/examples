@@ -187,11 +187,14 @@ export function assertConvergence(
   if (docs.length < 2) {
     return;
   }
-  const htmlStrings = docs.map((doc) => doc.toHTMLString());
-  const referenceHTML = htmlStrings[0];
-  htmlStrings.forEach((html, i) => {
-    expect(html).toBe(referenceHTML);
-  });
+  const order = (doc: Document) =>
+    doc.toArray().map(({ id, deleted }) => ({ id, deleted }));
+  const html = docs[0].toHTMLString();
+  const items = order(docs[0]);
+  for (const doc of docs.slice(1)) {
+    expect(doc.toHTMLString(), message).toBe(html);
+    expect(order(doc), message).toEqual(items);
+  }
 }
 
 /**

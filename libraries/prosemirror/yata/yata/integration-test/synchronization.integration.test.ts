@@ -10,7 +10,12 @@ import { ReplaceStep } from 'prosemirror-transform';
 import { exampleSetup } from 'prosemirror-example-setup';
 import schema from '../../example/schema.js';
 import { Document, Position } from '../document.js';
-import { TextItem, OpeningTagItem, ClosingTagItem } from '../item.js';
+import {
+  TextItem,
+  OpeningTagItem,
+  ClosingTagItem,
+  SetAttrItem,
+} from '../item.js';
 import {
   createMultiClientScenario,
   synchronizeDocs,
@@ -112,6 +117,97 @@ describe('YATA Document Synchronization Integration', () => {
   });
 
   describe('Concurrent Editing', () => {
+    const orders = [
+      [0, 1],
+      [1, 0],
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0],
+    ];
+    const pairs = ['a', 'ab', 'abc'].flatMap((a) =>
+      ['X', 'XY', 'XYZ'].map((b) => [a, b]),
+    );
+    const triples = pairs.flatMap((pair) =>
+      ['1', '12', '123'].map((c) => [...pair, c]),
+    );
+    const cases = orders.flatMap((order) =>
+      (order.length === 2 ? pairs : triples).map((texts) => ({ order, texts })),
+    );
+
+    test.each(cases)(
+      'insert $texts at one position, deliver $order',
+      ({ order, texts }) => {
+        // Arrange
+        const docs = createMultiClientScenario(texts.length);
+        docs[0].replaceItems(0, 0, createParagraphItems(''));
+        synchronizeDocs(docs);
+        docs.forEach((doc, i) => {
+          doc.replaceItems(1, 1, createTextItems(texts[i]));
+        });
+        const updates = docs.map((doc) => doc.toItems());
+
+        // Act
+        for (const i of order) {
+          docs.forEach((doc, j) => {
+            if (i !== j) doc.applyItems(updates[i], schema);
+          });
+        }
+
+        // Assert
+        assertConvergence(docs);
+        expectDocHTML(docs[0], `<paragraph>${texts.join('')}</paragraph>`);
+      },
+    );
+
+    test('a snapshot respects cross-client neighbors in either order', () => {
+      // Arrange
+      const [a, b, c, d] = createMultiClientScenario(4);
+      a.replaceItems(0, 0, createParagraphItems(''));
+      synchronizeDocs([a, b, c, d]);
+      b.replaceItems(1, 1, createTextItems('B'));
+      a.applyItems(b.toItems(), schema);
+      a.replaceItems(1, 1, createTextItems('A'));
+      const snapshot = a.toItems();
+
+      // Act
+      c.applyItems(snapshot, schema);
+      d.applyItems(
+        { [b.client]: snapshot[b.client], [a.client]: snapshot[a.client] },
+        schema,
+      );
+
+      // Assert
+      assertConvergence([a, c, d]);
+      expectDocHTML(c, '<paragraph>AB</paragraph>');
+      c.toProseMirrorDoc(schema).check();
+      expect(c.applyItems(snapshot, schema)).toEqual([]);
+    });
+
+    test('waits for a missing right neighbor across deliveries', () => {
+      // Arrange
+      const [a, b, c] = createMultiClientScenario(3);
+      a.replaceItems(0, 0, createParagraphItems(''));
+      synchronizeDocs([a, b, c]);
+      b.replaceItems(1, 1, createTextItems('B'));
+      a.applyItems(b.toItems(), schema);
+      a.replaceItems(1, 1, createTextItems('A'));
+      const first = { [a.client]: a.toItems()[a.client] };
+
+      // Act
+      const pending = c.applyItems(first, schema);
+      const duplicate = c.applyItems(first, schema);
+      c.applyItems(b.toItems(), schema);
+
+      // Assert
+      expect(pending).toEqual([]);
+      expect(duplicate).toEqual([]);
+      assertConvergence([a, c]);
+      expect(c.applyItems(a.toItems(), schema)).toEqual([]);
+    });
+
     test('B1: concurrent insertions at same position with deterministic ordering', () => {
       // Arrange
       const docs = createMultiClientScenario(2);
@@ -227,6 +323,44 @@ describe('YATA Document Synchronization Integration', () => {
   });
 
   describe('Deletion Semantics', () => {
+    test('a deletion waits for its target even if both neighbors exist', () => {
+      // Arrange
+      const a = createDocWithText('acd', 'a');
+      const b = new Document('b');
+      b.applyItems(a.toItems(), schema);
+      const target = new TextItem('b');
+      target.integrate(a.resolvePosition(1));
+      const insertion = target.toJSON();
+      const deletion = new SetAttrItem(target.id!, 'deleted', true);
+      deletion.integrate(a.resolvePosition(3));
+
+      // Act
+      b.applyItems({ a: [deletion.toJSON()] }, schema);
+      b.applyItems({ a: [insertion] }, schema);
+
+      // Assert
+      assertConvergence([a, b]);
+      expectDocHTML(b, 'acd');
+    });
+
+    test('a concurrent deletion and insertion converge including hidden items', () => {
+      // Arrange
+      const [a, b] = createMultiClientScenario(2);
+      a.replaceItems(0, 0, createParagraphItems('h'));
+      b.applyItems(a.toItems(), schema);
+      a.replaceItems(1, 1, createTextItems('ab'));
+      b.replaceItems(1, 2, []);
+
+      // Act
+      syncBidirectional(a, b);
+
+      // Assert
+      assertConvergence([a, b]);
+      expectDocHTML(a, '<paragraph>ab</paragraph>');
+      expect(a.applyItems(b.toItems(), schema)).toEqual([]);
+      expect(b.applyItems(a.toItems(), schema)).toEqual([]);
+    });
+
     test('C1: simple deletion propagation', () => {
       // Arrange
       const docs = createMultiClientScenario(2);
@@ -549,6 +683,40 @@ describe('YATA Document Synchronization Integration', () => {
   });
 
   describe('Edge Cases', () => {
+    test('a reference to a later clock does not block its own successor', () => {
+      // Arrange
+      const [a, b] = createMultiClientScenario(2);
+      const [first, second] = createTextItems('ab');
+      first.integrateInner(a, null, null);
+      second.integrateInner(a, first, null);
+      const update = { [a.client]: [second.toJSON(), first.toJSON()] };
+
+      // Act
+      b.applyItems(update, schema);
+
+      // Assert
+      expectDocHTML(b, 'ab');
+      expect(b.applyItems(update, schema)).toEqual([]);
+    });
+
+    test('an older update cannot restore a pending deleted item', () => {
+      // Arrange
+      const a = createDocWithText('ab', 'a');
+      const b = new Document('b');
+      const [first, second] = a.toItems().a;
+      a.toArray()[1].delete();
+      const deleted = a.toItems().a[1];
+
+      // Act
+      b.applyItems({ a: [deleted] }, schema);
+      b.applyItems({ a: [second] }, schema);
+      b.applyItems({ a: [first] }, schema);
+
+      // Assert
+      assertConvergence([a, b]);
+      expectDocHTML(b, 'a');
+    });
+
     test('E1: out-of-order item integration', () => {
       // Arrange
       const docs = createMultiClientScenario(2);

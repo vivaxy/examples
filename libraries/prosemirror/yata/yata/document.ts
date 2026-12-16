@@ -13,12 +13,13 @@ import {
   SetAttrItem,
   sliceToItems,
   fragmentToItems,
+  itemIdKey,
   itemsToSlice,
   Item,
   TextItem,
   NodeItem,
 } from './item.js';
-import type { ItemID, ClientMap, ItemChange } from './types.js';
+import type { AnyItemJSON, ItemID, ClientMap, ItemChange } from './types.js';
 
 export class Position {
   doc: Document;
@@ -86,6 +87,8 @@ export class Document {
   head: Item | null;
   client: string;
   clock: number;
+  // Missing neighbor or target ID -> items waiting for it, keyed by item ID.
+  private readonly waiting = new Map<string, Map<string, AnyItemJSON>>();
 
   static fromNodes(nodes: Fragment): Document {
     const doc = new Document();
@@ -474,20 +477,59 @@ export class Document {
 
     const changes: ItemChange[] = [];
 
-    // Integrate all items into the document and collect changes
-    Object.keys(clientMap).forEach((client) => {
-      const items = clientMap[client];
-      items.forEach((itemJSON) => {
-        const item = Item.fromJSON(itemJSON);
-        const change = item.putIntoDocument(this);
-        if (change) {
-          changes.push(change);
-        }
-      });
-    });
+    const known = new Map<string, Item>();
+    for (let item = this.head; item; item = item.right) {
+      known.set(itemIdKey(item.id!), item);
+    }
+    const queue = Object.values(clientMap).flat();
+    for (const json of queue) {
+      const key = itemIdKey(json.id);
+      const existing = known.get(key);
+      if (existing && (!json.deleted || existing.deleted)) continue;
+
+      const missing = !existing && this.missingDependency(json, known);
+      if (missing) {
+        const items =
+          this.waiting.get(missing) ?? new Map<string, AnyItemJSON>();
+        // An older snapshot must not resurrect a pending deletion.
+        if (!items.get(key)?.deleted) items.set(key, json);
+        this.waiting.set(missing, items);
+        continue;
+      }
+
+      const item = Item.fromJSON(json);
+      const change = item.putIntoDocument(this);
+      if (change) changes.push(change);
+      if (!existing) known.set(key, item);
+
+      // Retry only items blocked on this ID, including earlier deliveries.
+      const waiting = this.waiting.get(key);
+      if (waiting) {
+        this.waiting.delete(key);
+        for (const dependent of waiting.values()) queue.push(dependent);
+      }
+    }
 
     // Convert changes to ProseMirror steps using the pre-integration document state
     return this.changesToSteps(changes, schema, pmDoc);
+  }
+
+  private missingDependency(
+    item: AnyItemJSON,
+    known: Map<string, Item>,
+  ): string | undefined {
+    for (const id of [item.originalLeft, item.originalRight]) {
+      if (!id) continue;
+      // Detached neighbors can point at each other. A later local clock
+      // cannot have been a prerequisite when this item was created.
+      if (id.client === item.id.client && id.clock > item.id.clock) continue;
+      const key = itemIdKey(id);
+      if (!known.has(key)) return key;
+    }
+    if (item.type === 'setAttr') {
+      const target = itemIdKey(item.target);
+      if (!known.has(target)) return target;
+    }
   }
 
   private changesToSteps(

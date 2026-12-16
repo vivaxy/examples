@@ -38,8 +38,12 @@ function getItemId(item: Item, context: string = 'operation'): ItemID {
 }
 
 function itemIdsEqual(id1: ItemID | null, id2: ItemID | null): boolean {
-  if (!id1 || !id2) return false;
+  if (!id1 || !id2) return id1 === id2;
   return id1.client === id2.client && id1.clock === id2.clock;
+}
+
+export function itemIdKey(id: ItemID): string {
+  return `${id.client}:${id.clock}`;
 }
 
 export class ID {
@@ -99,7 +103,9 @@ export class Item {
       if (!this.originalLeft) {
         this.originalLeft = originalLeft.id;
       }
-      if (!originalLeft.originalRight) {
+      // Only detached items can be paired here. Changing an integrated
+      // neighbor's origin would make the two items depend on each other.
+      if (!originalLeft.originalRight && !originalLeft.isIntegrated(doc)) {
         originalLeft.originalRight = this.id || {
           client: doc.client,
           clock: doc.clock,
@@ -110,7 +116,7 @@ export class Item {
       if (!this.originalRight) {
         this.originalRight = originalRight.id;
       }
-      if (!originalRight.originalLeft) {
+      if (!originalRight.originalLeft && !originalRight.isIntegrated(doc)) {
         originalRight.originalLeft = this.id || {
           client: doc.client,
           clock: doc.clock,
@@ -158,128 +164,41 @@ export class Item {
       return;
     }
 
-    // Handle empty document cases
-    if (doc.head === null) {
-      if (!this.originalLeft && !this.originalRight) {
-        // First item ever - neither left nor right references
-        doc.head = this;
-        const pos = doc.resolvePosition();
-        if (this.deleted) {
-          return { type: 'delete', item: this, pmPosition: pos.pos };
-        }
-        return { type: 'insert', item: this, pmPosition: pos.pos };
-      }
-      if (!this.originalLeft && this.originalRight) {
-        // Has right reference but no left
-        doc.head = this;
-        const pos = doc.resolvePosition();
-        if (this.deleted) {
-          return { type: 'delete', item: this, pmPosition: pos.pos };
-        }
-        return { type: 'insert', item: this, pmPosition: pos.pos };
-      }
-    }
+    const left = doc.findItemById(this.originalLeft);
+    const pos = left ?? new Position(doc);
+    if (left) pos.forwardItem();
 
-    const originalLeftPos = doc.findItemById(this.originalLeft);
-    const originalRightPos = doc.findItemById(this.originalRight);
+    // Look ahead without committing to a position until we know which
+    // competing insertions (and their descendants) precede this item.
+    const scanned = new Map<string, number>();
+    let prefixLength = 0;
+    for (let next = pos.right; next; next = next.right) {
+      if (itemIdsEqual(next.id, this.originalRight)) break;
 
-    if (!originalLeftPos && !originalRightPos) {
-      // Neither reference found - this can happen when integrating concurrent
-      // inserts that both started from empty documents
-      // Place at the beginning and use CRDT ordering
-      const pos = doc.resolvePosition(0);
-
-      // Scan forward to find correct position based on item ordering
-      // Skip items that should come before us (lessThan)
-      while (pos.canForward()) {
-        const nextItem = pos.right;
-
-        if (nextItem && nextItem.lessThan(this)) {
-          pos.forward();
-        } else {
+      const offset = scanned.size + 1;
+      if (itemIdsEqual(next.originalLeft, this.originalLeft)) {
+        if (next.lessThan(this)) {
+          prefixLength = offset;
+        } else if (itemIdsEqual(next.originalRight, this.originalRight)) {
           break;
         }
+      } else {
+        const origin =
+          next.originalLeft && scanned.get(itemIdKey(next.originalLeft));
+        if (!origin) break;
+        // Follow a run only if its origin is already in the accepted prefix.
+        if (origin <= prefixLength) prefixLength = offset;
       }
-
-      this.insertIntoPosition(pos);
-      if (this.left === null) {
-        doc.head = this;
-      }
-      if (this.deleted) {
-        return { type: 'delete', item: this, pmPosition: pos.pos };
-      }
-      return { type: 'insert', item: this, pmPosition: pos.pos };
-    }
-    if (originalLeftPos) {
-      // findItemById returns position where pos.right === found item
-      // We need position after the item, so advance once
-      // Use forwardItem() instead of forward() because forward() skips deleted items
-      // and we want to scan from right after originalLeft, even if it's deleted
-      originalLeftPos.forwardItem();
-
-      // Scan right to find the correct position
-      // Skip items that should come before us according to YATA algorithm:
-      // 1. Items with same originalLeft that are lessThan us
-      // 2. Items whose originalRight equals our originalLeft that are lessThan us
-      // But stop if we reach our originalRight (don't go past it)
-      while (originalLeftPos.right) {
-        const nextItem = originalLeftPos.right;
-
-        // Check if nextItem has the same originalLeft as us
-        const nextHasSameOriginalLeft = itemIdsEqual(
-          nextItem.originalLeft,
-          this.originalLeft,
-        );
-
-        // Check if nextItem's originalRight equals our originalLeft
-        const nextOriginalRightEqualsOurOriginalLeft = itemIdsEqual(
-          nextItem.originalRight,
-          this.originalLeft,
-        );
-
-        // Determine if YATA rules say to skip this item:
-        // - It has same originalLeft AND should come before us, OR
-        // - Its originalRight equals our originalLeft AND should come before us
-        const shouldSkipByYATA =
-          (nextHasSameOriginalLeft && nextItem.lessThan(this)) ||
-          (nextOriginalRightEqualsOurOriginalLeft && nextItem.lessThan(this));
-
-        if (shouldSkipByYATA) {
-          // Check BEFORE advancing - originalRight is a hard boundary we must not cross
-          // This ensures items inserted between originalLeft and originalRight stay there
-          if (itemIdsEqual(nextItem.id, this.originalRight)) {
-            break;
-          }
-          // Use forwardItem() instead of forward() to avoid skipping deleted items
-          // We want to check every item in the linked list, including deleted ones
-          originalLeftPos.forwardItem();
-        } else {
-          // YATA rules don't match - stop here
-          break;
-        }
-      }
-      this.insertIntoPosition(originalLeftPos);
-      if (this.deleted) {
-        return { type: 'delete', item: this, pmPosition: originalLeftPos.pos };
-      }
-      return { type: 'insert', item: this, pmPosition: originalLeftPos.pos };
+      scanned.set(itemIdKey(next.id!), offset);
     }
 
-    // Only originalRight is found - insert before originalRight
-    if (originalRightPos) {
-      // originalRightPos is where pos.right === originalRight item
-      // Insert at this position (before originalRight)
-      this.insertIntoPosition(originalRightPos);
-
-      // Update doc.head if we inserted at the beginning
-      if (this.left === null) {
-        doc.head = this;
-      }
-      if (this.deleted) {
-        return { type: 'delete', item: this, pmPosition: originalRightPos.pos };
-      }
-      return { type: 'insert', item: this, pmPosition: originalRightPos.pos };
-    }
+    for (let i = 0; i < prefixLength; i++) pos.forwardItem();
+    this.insertIntoPosition(pos);
+    return {
+      type: this.deleted ? 'delete' : 'insert',
+      item: this,
+      pmPosition: pos.pos,
+    };
   }
 
   delete(): void {
