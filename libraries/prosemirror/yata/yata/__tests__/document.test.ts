@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'vitest';
 import { Slice, Fragment } from 'prosemirror-model';
-import { ReplaceStep, ReplaceAroundStep } from 'prosemirror-transform';
+import { ReplaceStep, ReplaceAroundStep, Transform } from 'prosemirror-transform';
 import schema from '../../example/schema.js';
 import { Position, Document } from '../document.js';
 import {
@@ -432,18 +432,18 @@ describe('applyItems - step generation', function () {
     const deletePos = doc1.resolvePosition(9);
     deletePos.right!.delete();
 
-    // Act - sync to doc2
+    // Act
+    const tr = new Transform(doc2.toProseMirrorDoc(schema));
     const steps = doc2.applyItems(doc1.toItems(), schema);
+    for (const step of steps) tr.step(step);
 
-    // Assert
-    expect(steps.length).toBe(2); // separate steps for non-adjacent changes
-    // First step: bare text insertion at YATA position 1
-    expect(steps[0].from).toBe(1);
-    expect(steps[0].to).toBe(1);
-    // Second step: deletion at YATA position 8 (in doc2's coordinate system)
-    // Note: These are YATA positions which include tag items, not ProseMirror positions
-    expect(steps[1].from).toBe(8);
-    expect(steps[1].to).toBe(9);
+    // Assert - The original 's' arrives as deleted before the new 'X'.
+    expect(steps.map(({ from, to }) => [from, to])).toEqual([
+      [8, 9],
+      [1, 1],
+    ]);
+    expect(tr.doc.eq(doc1.toProseMirrorDoc(schema))).toBe(true);
+    expect(tr.doc.eq(doc2.toProseMirrorDoc(schema))).toBe(true);
   });
 
   test('should handle paragraph insertion with tags', function () {

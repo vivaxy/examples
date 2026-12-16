@@ -137,6 +137,23 @@ describe('Item.greaterThan() - CRDT Ordering', function () {
 });
 
 describe('Item.putIntoDocument() - Out-of-order Integration', function () {
+  test('a new tombstone remains an anchor without deleting visible text', () => {
+    // Arrange
+    const doc = createDocWithText('a');
+    const tombstone = new TextItem('x');
+    tombstone.id = { client: 'remote', clock: 0 };
+    tombstone.originalRight = doc.head!.id;
+    tombstone.delete();
+
+    // Act
+    const change = tombstone.putIntoDocument(doc);
+
+    // Assert
+    expect(change).toBeUndefined();
+    expect(doc.findItemById(tombstone.id)?.right).toBe(tombstone);
+    expect(doc.toHTMLString()).toBe('a');
+  });
+
   test('already integrated items return early', function () {
     const doc = createDocWithText('abc');
     const firstItem = doc.head!;

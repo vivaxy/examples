@@ -220,8 +220,10 @@ export class Item {
 
     for (let i = 0; i < prefixLength; i++) pos.forwardItem();
     this.insertIntoPosition(pos);
+    // A tombstone received for the first time was never visible here.
+    if (this.deleted) return;
     return {
-      type: this.deleted ? 'delete' : 'insert',
+      type: 'insert',
       item: this,
       pmPosition: pos.pos,
     };

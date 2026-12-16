@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'vitest';
-import { EditorState } from 'prosemirror-state';
+import { EditorState, type Transaction } from 'prosemirror-state';
 import { ReplaceStep } from 'prosemirror-transform';
 import schema from '../../example/schema.js';
 import { Document } from '../document.js';
@@ -317,6 +317,49 @@ describe('applyItems - ProseMirror roundtrip', function () {
     );
   });
 
+  const edits: [string, (tr: Transaction) => Transaction, string, number][] = [
+    [
+      'insert twice at the same position',
+      (tr) => tr.insertText('B', 1).insertText('A', 1),
+      'ABhello',
+      1,
+    ],
+    [
+      'delete before sync',
+      (tr) => tr.insertText('B', 1).delete(1, 2),
+      'hello',
+      0,
+    ],
+    ['replace text', (tr) => tr.insertText('X', 2, 4), 'hXlo', 1],
+  ];
+  test.each(edits)('%s', (_, edit, expected, stepCount) => {
+    // Arrange
+    const state = EditorState.create({
+      schema,
+      doc: schema.node('doc', null, [
+        schema.node('paragraph', null, schema.text('hello')),
+      ]),
+    });
+    const sender = Document.fromNodes(state.doc.content);
+    const receiver = new Document();
+    receiver.applyItems(sender.toItems(), schema);
+
+    // Act
+    const local = edit(state.tr);
+    for (const step of local.steps) sender.applyStep(step);
+    const update = sender.toItems();
+    const steps = receiver.applyItems(update, schema);
+    const remote = state.tr;
+    for (const step of steps) remote.step(step);
+
+    // Assert
+    expect(steps).toHaveLength(stepCount);
+    expect(remote.doc.textContent).toBe(expected);
+    expect(remote.doc.eq(local.doc)).toBe(true);
+    expect(remote.doc.eq(receiver.toProseMirrorDoc(schema))).toBe(true);
+    expect(receiver.applyItems(update, schema)).toEqual([]);
+  });
+
   test('complex multi-operation transaction', function () {
     // ARRANGE
     const state1 = EditorState.create({
@@ -336,7 +379,7 @@ describe('applyItems - ProseMirror roundtrip', function () {
     const originalSteps: ReplaceStep[] = [];
     let tr = state1.tr;
     tr = tr.insertText('START', 1); // Insert at beginning of first paragraph
-    tr = tr.delete(10, 12); // Delete "se" from "second"
+    tr = tr.delete(13, 15); // Delete "se" after inserting "START"
     tr.steps.forEach((step) => originalSteps.push(step as ReplaceStep));
     const state1Updated = state1.apply(tr);
 

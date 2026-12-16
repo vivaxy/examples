@@ -1,5 +1,5 @@
-import type { Schema, Node } from 'prosemirror-model';
-import { Slice, Fragment } from 'prosemirror-model';
+import type { Schema, Node, Fragment } from 'prosemirror-model';
+import { Slice } from 'prosemirror-model';
 import type {
   Step,
   AddMarkStep,
@@ -388,7 +388,16 @@ export class Document {
         const id = itemIdKey(json.id);
         const item = Item.fromJSON(json);
         const change = item.putIntoDocument(this);
-        if (change) changes.push(change);
+        if (change) {
+          changes.push(change);
+          // Tags integrated directly can arrive without a StructureChange.
+          if (
+            change.item instanceof OpeningTagItem ||
+            change.item instanceof ClosingTagItem
+          ) {
+            structural = true;
+          }
+        }
         if (!known.has(id)) known.set(id, item);
         const waiting = this.waiting.get(id);
         if (waiting) {
@@ -418,7 +427,7 @@ export class Document {
         ),
       ];
     }
-    return this.changesToSteps(changes, schema, pmDoc);
+    return this.changesToSteps(changes, schema);
   }
 
   private collectBatches(
@@ -675,195 +684,19 @@ export class Document {
     }
   }
 
-  private changesToSteps(
-    changes: ItemChange[],
-    schema: Schema,
-    pmDoc: Node,
-  ): ReplaceStep[] {
-    if (changes.length === 0) {
-      return [];
-    }
-
-    // Sort changes by pmPosition (ascending)
-    const sortedChanges = [...changes].sort(
-      (a, b) => a.pmPosition - b.pmPosition,
-    );
-
-    // Group adjacent changes of the same type
-    interface ChangeGroup {
-      type: 'insert' | 'delete';
-      items: Item[];
-      startPos: number;
-    }
-
-    const groups: ChangeGroup[] = [];
-    let currentGroup: ChangeGroup | null = null;
-
-    for (const change of sortedChanges) {
-      // For deletions: group if same position (consecutive deletions at same PM position)
-      // For insertions: group if at same position OR consecutive positions
-      // Same position grouping is needed for operations like paragraph splits where
-      // multiple items (</p><p>) are inserted at the same location
-      const canGroup = currentGroup &&
-        currentGroup.type === change.type &&
-        (currentGroup.type === 'delete'
-          ? currentGroup.startPos === change.pmPosition
-          : currentGroup.startPos === change.pmPosition ||
-            currentGroup.startPos + currentGroup.items.length === change.pmPosition);
-
-      if (!canGroup) {
-        // Start a new group
-        if (currentGroup) {
-          groups.push(currentGroup);
-        }
-        currentGroup = {
-          type: change.type,
-          items: [change.item],
-          startPos: change.pmPosition,
-        };
-      } else {
-        // Extend current group
-        currentGroup!.items.push(change.item);
-      }
-    }
-    if (currentGroup) {
-      groups.push(currentGroup);
-    }
-
-    // Convert groups to ReplaceStep objects
-    // Process in reverse order (highest position first) to avoid position shifts
+  private changesToSteps(changes: ItemChange[], schema: Schema): ReplaceStep[] {
     const steps: ReplaceStep[] = [];
-    for (let i = groups.length - 1; i >= 0; i--) {
-      const group = groups[i];
-      if (group.type === 'insert') {
-        // Insert: from=to=startPos, slice contains new items
-        const slice = itemsToSlice(group.items, schema);
-        // Calculate proper open depths using actual document structure
-        const { openStart, openEnd } = this.calculateInsertOpenDepths(
-          slice,
-          group.startPos,
-          pmDoc,
-        );
-        const adjustedSlice = new Slice(slice.content, openStart, openEnd);
-        steps.push(new ReplaceStep(group.startPos, group.startPos, adjustedSlice));
-      } else {
-        // Delete: from=startPos, to=startPos+count, slice is empty
-        const count = group.items.length;
-        const endPos = group.startPos + count;
-        // Calculate proper open depths using actual document structure
-        const { openStart, openEnd } = this.calculateDeleteOpenDepths(
-          group.items,
-          group.startPos,
-          endPos,
-          pmDoc,
-        );
-        const slice = new Slice(Fragment.empty, openStart, openEnd);
-        steps.push(new ReplaceStep(group.startPos, endPos, slice));
-      }
+    // Each position already includes the effects of all preceding changes.
+    for (const { type, item, pmPosition: pos } of changes) {
+      const step =
+        type === 'insert'
+          ? new ReplaceStep(pos, pos, itemsToSlice([item], schema))
+          : new ReplaceStep(pos, pos + 1, Slice.empty);
+      const merged = steps.at(-1)?.merge(step);
+      if (merged) steps[steps.length - 1] = merged;
+      else steps.push(step);
     }
-
-    // Reverse to get correct application order (low to high positions)
-    return steps.reverse();
-  }
-
-  /**
-   * Calculate proper openStart and openEnd for deletion based on actual
-   * ProseMirror document structure at the deletion positions.
-   *
-   * Uses ProseMirror's resolve() to determine the true nesting depth,
-   * rather than inferring from item sequence which can be incorrect
-   * after CRDT integration.
-   *
-   * openEnd: The depth at the start position (before the first deleted item)
-   * openStart: The depth at the end position (after the last deleted item)
-   */
-  private calculateDeleteOpenDepths(
-    items: Item[],
-    startPos: number,
-    endPos: number,
-    pmDoc: Node,
-  ): {
-    openStart: number;
-    openEnd: number;
-  } {
-    try {
-      // Resolve actual positions in ProseMirror document
-      const $start = pmDoc.resolve(startPos);
-      const $end = pmDoc.resolve(endPos);
-
-      // Find shared ancestor depth
-      const sharedDepth = $start.sharedDepth(endPos);
-
-      // Calculate how many levels to "open" at each end
-      // openEnd: levels from start position to shared ancestor
-      // openStart: levels from end position to shared ancestor
-      const openEnd = $start.depth - sharedDepth;
-      const openStart = $end.depth - sharedDepth;
-
-      return { openStart, openEnd };
-    } catch (error) {
-      // Fallback if positions are invalid (shouldn't happen normally)
-      console.warn(
-        'ProseMirror position resolution failed, using item-based fallback:',
-        error,
-      );
-      return this.calculateDeleteOpenDepthsFromItems(items);
-    }
-  }
-
-  /**
-   * Calculate proper openStart and openEnd for insertion based on actual
-   * ProseMirror document structure at the insertion position.
-   *
-   * Ensures that the slice's open depths are compatible with the document
-   * structure by clamping them to not exceed the depth at the insertion point.
-   */
-  private calculateInsertOpenDepths(
-    slice: Slice,
-    pos: number,
-    pmDoc: Node,
-  ): {
-    openStart: number;
-    openEnd: number;
-  } {
-    // Use the depths calculated by itemsToSlice, which are based on the
-    // actual structure of the items (leading closing tags → openStart,
-    // trailing opening tags → openEnd)
-    return { openStart: slice.openStart, openEnd: slice.openEnd };
-  }
-
-  /**
-   * Fallback: Calculate depths by examining item sequence.
-   * Used only if ProseMirror position resolution fails.
-   */
-  private calculateDeleteOpenDepthsFromItems(items: Item[]): {
-    openStart: number;
-    openEnd: number;
-  } {
-    let openEnd = 0;
-    let openStart = 0;
-
-    // Count closing tags before opening tags at start
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item instanceof ClosingTagItem) {
-        openEnd++;
-      } else if (item instanceof OpeningTagItem) {
-        break;
-      }
-    }
-
-    // Count opening tags after closing tags at end
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i];
-      if (item instanceof OpeningTagItem) {
-        openStart++;
-      } else if (item instanceof ClosingTagItem) {
-        break;
-      }
-    }
-
-    return { openStart, openEnd };
+    return steps;
   }
 
   findItemById(id: ItemID | null): Position | null {
