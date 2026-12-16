@@ -21,6 +21,13 @@ export interface ItemID {
   clock: number;
 }
 
+// Inclusive clock range of one atomic structural edit.
+export interface StructureChange {
+  client: string;
+  startClock: number;
+  endClock: number;
+}
+
 export type ItemType =
   | 'text'
   | 'openingTag'
@@ -45,6 +52,7 @@ export interface BaseItemJSON {
   originalLeft?: ItemID;
   originalRight?: ItemID;
   deleted?: boolean;
+  structure?: StructureChange;
 }
 
 export interface TextItemJSON extends BaseItemJSON {

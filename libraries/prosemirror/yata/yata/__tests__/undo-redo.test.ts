@@ -131,33 +131,30 @@ describe('Undo/Redo - Paragraph Operations', () => {
     const doc = createDocWithParagraph('first');
 
     // Insert new paragraph
-    doc.applyStep(
-      new ReplaceStep(
-        7,
-        7,
-        new Slice(
-          Fragment.from(schema.node('paragraph', null, [schema.text('second')])),
-          0,
-          0,
-        ),
+    const initial = doc.toProseMirrorDoc(schema);
+    const insert = new ReplaceStep(
+      7,
+      7,
+      new Slice(
+        Fragment.from(schema.node('paragraph', null, [schema.text('second')])),
+        0,
+        0,
       ),
     );
+    doc.applyStep(insert);
     expectDocHTML(doc, '<paragraph>first</paragraph><paragraph>second</paragraph>');
 
-    // Undo: delete second paragraph with proper openEnd depth
-    doc.applyStep(new ReplaceStep(7, 14, new Slice(Fragment.empty, 0, 0)));
-    // After undo, the closing tag may remain as a deleted item (tombstone)
-    expect(doc.toHTMLString()).toContain('first');
-    expect(doc.toHTMLString()).not.toContain('second');
+    // Undo the complete paragraph, including both tags.
+    doc.applyStep(insert.invert(initial));
+    expectDocHTML(doc, '<paragraph>first</paragraph>');
   });
 
   test('undo paragraph deletion', () => {
     const doc = createDocWithParagraphs(['first', 'second']);
 
-    // Delete second paragraph (positions 7-14)
-    doc.applyStep(new ReplaceStep(7, 14, new Slice(Fragment.empty, 0, 0)));
-    expect(doc.toHTMLString()).toContain('first');
-    expect(doc.toHTMLString()).not.toContain('second');
+    // The second paragraph occupies 6 text positions and 2 tag positions.
+    doc.applyStep(new ReplaceStep(7, 15, Slice.empty));
+    expectDocHTML(doc, '<paragraph>first</paragraph>');
 
     // Undo: re-insert second paragraph
     doc.applyStep(

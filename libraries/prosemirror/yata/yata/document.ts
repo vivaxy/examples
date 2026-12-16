@@ -19,7 +19,13 @@ import {
   TextItem,
   NodeItem,
 } from './item.js';
-import type { AnyItemJSON, ItemID, ClientMap, ItemChange } from './types.js';
+import type {
+  AnyItemJSON,
+  ItemID,
+  ClientMap,
+  ItemChange,
+  StructureChange,
+} from './types.js';
 
 export class Position {
   doc: Document;
@@ -52,21 +58,13 @@ export class Position {
     }
     this.left = this.right;
     this.right = this.right!.right;
-    if (!this.left!.deleted) {
+    if (!this.left!.deleted && !(this.left instanceof SetAttrItem)) {
       this.pos += 1;
       if (this.left instanceof OpeningTagItem) {
         this.paths.push(this.left);
       }
       if (this.left instanceof ClosingTagItem) {
-        // Only pop from paths if we have a matching opening tag
-        // This can happen when findItemById() traverses the document starting
-        // from the beginning with an empty paths array
-        if (this.paths.length > 0) {
-          console.assert(
-            this.left.tagName === this.paths[this.paths.length - 1].tagName,
-          );
-          this.paths.pop();
-        }
+        this.paths.pop();
       }
     }
   }
@@ -81,22 +79,23 @@ export class Position {
   }
 }
 
+function structureKey(change: StructureChange): string {
+  return itemIdKey({ client: change.client, clock: change.startClock });
+}
+
 let docId = 0;
 
 export class Document {
   head: Item | null;
   client: string;
   clock: number;
-  // Missing neighbor or target ID -> items waiting for it, keyed by item ID.
-  private readonly waiting = new Map<string, Map<string, AnyItemJSON>>();
+  // Group fragments by clock before waiting for external neighbors and targets.
+  private readonly fragments = new Map<string, Map<number, AnyItemJSON>>();
+  private readonly waiting = new Map<string, Map<string, AnyItemJSON[]>>();
 
   static fromNodes(nodes: Fragment): Document {
     const doc = new Document();
-    const items = fragmentToItems(nodes);
-    const pos = new Position(doc);
-    items.forEach(function (item) {
-      item.integrate(pos);
-    });
+    doc.replaceItems(0, 0, fragmentToItems(nodes));
     return doc;
   }
 
@@ -109,14 +108,8 @@ export class Document {
     this.clock = 0;
   }
 
-  /**
-   * @param from
-   * @param to
-   * @param items
-   */
   replaceItems(from: number, to: number, items: Item[]): void {
-    this.replaceItemsInner(from, to, items);
-    this.updatePairedTagsAfterReplace(items);
+    this.replaceAroundItems(from, to, from, from, items, 0);
   }
 
   replaceAroundItems(
@@ -127,207 +120,82 @@ export class Document {
     items: Item[],
     insert: number,
   ): void {
-    this.replaceItemsInner(gapTo, to, items.slice(insert));
-    this.replaceItemsInner(from, gapFrom, items.slice(0, insert));
-    this.updatePairedTagsAfterReplace(items);
-  }
-
-  replaceItemsInner(from: number, to: number, items: Item[]): void {
-    const $pos = this.resolvePosition(from);
-    let currentPos = from;
-    while (currentPos < to) {
-      console.assert($pos.right !== null, 'Unexpected position ' + to);
-      const item = $pos.right!;
-
-      // Create a SetAttrItem with deleted: true pointing to this item
-      if (item.id) {
-        const setAttrItem = new SetAttrItem(item.id, 'deleted', true);
-        setAttrItem.integrate($pos);
-      }
-
-      // Mark the target as deleted immediately (local operation)
-      item.delete();
-      $pos.forwardToDeletionEnd();
-      currentPos++;
-    }
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (i === 0 && !this.head) {
-        this.head = item;
-      }
-      item.integrate($pos);
-    }
-  }
-
-  updatePairedTagsAfterReplace(items: Item[]): void {
-    // Get position at the end of document for integrating SetAttrItems
-    const $pos = new Position(this);
-    while ($pos.right) {
-      $pos.forward();
-    }
-
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (item instanceof ClosingTagItem && item.targetId) {
-        // Find the opening tag by ID
-        const openingPos = this.findItemById(item.targetId);
-        const target = openingPos?.right;
-
-        if (target && !items.includes(target) && target.deleted) {
-          // Target was deleted in this replace operation, find a new valid opening tag
-          const newTarget = this.findNewOpeningTarget(
-            item as ClosingTagItem,
-            items,
-          );
-          if (newTarget && newTarget.id && item.id) {
-            // Create SetAttrItem to update this item's targetId
-            const setAttrItem1 = new SetAttrItem(
-              item.id,
-              'targetId',
-              newTarget.id,
-            );
-            setAttrItem1.integrate($pos);
-
-            // Create SetAttrItem to update the new target's targetId
-            const setAttrItem2 = new SetAttrItem(
-              newTarget.id,
-              'targetId',
-              item.id,
-            );
-            setAttrItem2.integrate($pos);
-          }
-        } else if (target && !items.includes(target) && !target.deleted) {
-          // this is a closing item, and its corresponding opening item is not newly integrated and not deleted
-          (target as OpeningTagItem).replaceWithClosingTagItem(this, item);
-        }
-      }
-      if (item instanceof OpeningTagItem) {
-        if (!item.targetId) {
-          // This opening tag has no target, find a matching closing tag
-          const newTarget = this.findNewClosingTarget(
-            item as OpeningTagItem,
-            items,
-          );
-          if (newTarget && newTarget.id && item.id) {
-            // Create SetAttrItem to update this item's targetId
-            const setAttrItem1 = new SetAttrItem(
-              item.id,
-              'targetId',
-              newTarget.id,
-            );
-            setAttrItem1.integrate($pos);
-
-            // Create SetAttrItem to update the new target's targetId
-            const setAttrItem2 = new SetAttrItem(
-              newTarget.id,
-              'targetId',
-              item.id,
-            );
-            setAttrItem2.integrate($pos);
-          }
-        } else {
-          // Find the closing tag by ID
-          const closingPos = this.findItemById(item.targetId);
-          const target = closingPos?.right;
-
-          if (target && !items.includes(target) && target.deleted) {
-            // Target was deleted in this replace operation, find a new valid closing tag
-            const newTarget = this.findNewClosingTarget(
-              item as OpeningTagItem,
-              items,
-            );
-            if (newTarget && newTarget.id && item.id) {
-              // Create SetAttrItem to update this item's targetId
-              const setAttrItem1 = new SetAttrItem(
-                item.id,
-                'targetId',
-                newTarget.id,
-              );
-              setAttrItem1.integrate($pos);
-
-              // Create SetAttrItem to update the new target's targetId
-              const setAttrItem2 = new SetAttrItem(
-                newTarget.id,
-                'targetId',
-                item.id,
-              );
-              setAttrItem2.integrate($pos);
-            }
-          } else if (target && !items.includes(target) && !target.deleted) {
-            // this is an opening item, and its corresponding closing item is not newly integrated and not deleted
-            (target as ClosingTagItem).replaceWithOpeningTagItem(this, item);
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Find a new valid opening tag for a closing tag whose original target was deleted.
-   * Searches backward from the closing tag to find an undeleted opening tag of the same
-   * type that either has no targetId or whose targetId points to a deleted item.
-   */
-  findNewOpeningTarget(
-    closingTag: ClosingTagItem,
-    newlyIntegratedItems: Item[],
-  ): OpeningTagItem | null {
-    let current = closingTag.left;
-    while (current) {
+    const before = this.toArray().filter(
+      (item) => !item.deleted && !(item instanceof SetAttrItem),
+    );
+    const after = [
+      ...before.slice(0, from),
+      ...items.slice(0, insert),
+      ...before.slice(gapFrom, gapTo),
+      ...items.slice(insert),
+      ...before.slice(to),
+    ];
+    // Match the final sequence, including the retained gap of a ReplaceAroundStep.
+    // If either end changes, both ends need fresh IDs. Never redirect an old pair.
+    const stack: number[] = [];
+    for (let i = 0; i < after.length; i++) {
+      const item = after[i];
+      if (item instanceof OpeningTagItem) stack.push(i);
+      if (!(item instanceof ClosingTagItem)) continue;
+      const start = stack.pop();
+      if (start === undefined) throw new Error('Missing opening tag');
+      const open = after[start] as OpeningTagItem;
       if (
-        current instanceof OpeningTagItem &&
-        current.tagName === closingTag.tagName &&
-        !current.deleted &&
-        !newlyIntegratedItems.includes(current)
-      ) {
-        // Check if this opening tag is available (no valid targetId pairing)
-        if (!current.targetId) {
-          return current;
-        }
-        const targetPos = this.findItemById(current.targetId);
-        // Target is available if it doesn't exist or is deleted
-        if (!targetPos || !targetPos.right || targetPos.right.deleted) {
-          return current;
-        }
-      }
-      current = current.left;
+        open.targetId &&
+        item.id &&
+        itemIdKey(open.targetId) === itemIdKey(item.id)
+      )
+        continue;
+      if (open.id) after[start] = new OpeningTagItem(open.tagName, open.attrs);
+      if (item.id || item.tagName !== open.tagName)
+        after[i] = new ClosingTagItem(open.tagName);
     }
-    return null;
-  }
+    if (stack.length) throw new Error('Missing closing tag');
 
-  /**
-   * Find a new valid closing tag for an opening tag whose original target was deleted.
-   * Searches forward from the opening tag to find an undeleted closing tag of the same
-   * type that either has no targetId or whose targetId points to a deleted item.
-   */
-  findNewClosingTarget(
-    openingTag: OpeningTagItem,
-    newlyIntegratedItems: Item[],
-  ): ClosingTagItem | null {
-    let current = openingTag.right;
-    while (current) {
-      if (
-        current instanceof ClosingTagItem &&
-        current.tagName === openingTag.tagName &&
-        !current.deleted &&
-        !newlyIntegratedItems.includes(current)
-      ) {
-        // Check if this closing tag is available (no valid targetId pairing)
-        if (!current.targetId) {
-          return current;
+    const pos = this.resolvePosition(0);
+    const created: Item[] = [];
+    let structural = false;
+    const integrate = (item: Item) => {
+      item.integrate(pos);
+      created.push(item);
+      if (item instanceof OpeningTagItem) structural = true;
+    };
+    // Keep each replacement just outside the original pair. Its deletion
+    // record anchors the new boundary at a gap shared with adjacent blocks.
+    for (let i = 0; i <= after.length; i++) {
+      let start = i;
+      while (i < after.length && !after[i].id) i++;
+      while (pos.right && pos.right !== after[i]) {
+        const removed = pos.right;
+        if (removed instanceof ClosingTagItem) {
+          structural = true;
+          removed.delete();
+          pos.forwardItem();
         }
-        const targetPos = this.findItemById(current.targetId);
-        // Target is available if it doesn't exist or is deleted
-        if (!targetPos || !targetPos.right || targetPos.right.deleted) {
-          return current;
+        integrate(new SetAttrItem(removed.id!, 'deleted', true));
+        if (removed instanceof OpeningTagItem) {
+          while (start < i && after[start] instanceof OpeningTagItem)
+            integrate(after[start++]);
         }
+        pos.forwardToDeletionEnd();
       }
-      current = current.right;
+      for (let j = start; j < i; j++) integrate(after[j]);
+      if (pos.right) pos.forward();
     }
-    return null;
+
+    if (structural) {
+      const structure = {
+        client: this.client,
+        startClock: created[0].id!.clock,
+        endClock: this.clock - 1,
+      };
+      for (const item of created) item.structure = structure;
+    }
   }
 
   resolvePosition(value: number = 0): Position {
     const pos = new Position(this);
+    pos.forwardToDeletionEnd();
     while (pos.pos < value) {
       pos.forward();
     }
@@ -457,11 +325,30 @@ export class Document {
   toItems(): ClientMap {
     const clientMap: ClientMap = {};
     const items = this.toArray();
+    // A partial snapshot must not apply a deletion or a conflict decision early.
+    const structuralDeletes = new Set<string>();
+    for (const item of items) {
+      if (
+        item.structure &&
+        item instanceof SetAttrItem &&
+        item.key === 'deleted'
+      ) {
+        structuralDeletes.add(itemIdKey(item.target));
+      }
+    }
     items.forEach(function (item) {
       if (!clientMap[item.id!.client]) {
         clientMap[item.id!.client] = [];
       }
-      clientMap[item.id!.client].push(item.toJSON());
+      const json = item.toJSON();
+      if (
+        structuralDeletes.has(itemIdKey(json.id)) ||
+        (item.structure &&
+          (item instanceof OpeningTagItem || item instanceof ClosingTagItem))
+      ) {
+        delete json.deleted;
+      }
+      clientMap[item.id!.client].push(json);
     });
     Object.keys(clientMap).forEach(function (client) {
       clientMap[client] = clientMap[client].sort(function (a, b) {
@@ -472,7 +359,7 @@ export class Document {
   }
 
   applyItems(clientMap: ClientMap, schema: Schema): ReplaceStep[] {
-    // Get the document state BEFORE applying changes to calculate correct depths
+    // Structural edits are projected as a single diff from this document.
     const pmDoc = this.toProseMirrorDoc(schema);
 
     const changes: ItemChange[] = [];
@@ -481,54 +368,310 @@ export class Document {
     for (let item = this.head; item; item = item.right) {
       known.set(itemIdKey(item.id!), item);
     }
-    const queue = Object.values(clientMap).flat();
-    for (const json of queue) {
-      const key = itemIdKey(json.id);
+    const queue = this.collectBatches(clientMap, known);
+    let structural = false;
+    for (const batch of queue) {
+      const first = batch[0];
+      const key = itemIdKey(first.id);
       const existing = known.get(key);
-      if (existing && (!json.deleted || existing.deleted)) continue;
-
-      const missing = !existing && this.missingDependency(json, known);
+      if (existing && (!first.deleted || existing.deleted)) continue;
+      const missing = !existing && this.missingDependency(batch, known);
       if (missing) {
-        const items =
-          this.waiting.get(missing) ?? new Map<string, AnyItemJSON>();
-        // An older snapshot must not resurrect a pending deletion.
-        if (!items.get(key)?.deleted) items.set(key, json);
-        this.waiting.set(missing, items);
+        const pending =
+          this.waiting.get(missing) ?? new Map<string, AnyItemJSON[]>();
+        if (!pending.get(key)?.[0].deleted) pending.set(key, batch);
+        this.waiting.set(missing, pending);
         continue;
       }
 
-      const item = Item.fromJSON(json);
-      const change = item.putIntoDocument(this);
-      if (change) changes.push(change);
-      if (!existing) known.set(key, item);
-
-      // Retry only items blocked on this ID, including earlier deliveries.
-      const waiting = this.waiting.get(key);
-      if (waiting) {
-        this.waiting.delete(key);
-        for (const dependent of waiting.values()) queue.push(dependent);
+      for (const json of batch) {
+        const id = itemIdKey(json.id);
+        const item = Item.fromJSON(json);
+        const change = item.putIntoDocument(this);
+        if (change) changes.push(change);
+        if (!known.has(id)) known.set(id, item);
+        const waiting = this.waiting.get(id);
+        if (waiting) {
+          this.waiting.delete(id);
+          for (const dependent of waiting.values()) queue.push(dependent);
+        }
+      }
+      if (!existing && first.structure) {
+        this.fragments.delete(key);
+        structural = true;
       }
     }
 
-    // Convert changes to ProseMirror steps using the pre-integration document state
+    if (changes.length === 0 && !structural) return [];
+    if (this.resolveStructures(known, schema) || structural) {
+      // One step exposes only the final, balanced structure to ProseMirror.
+      const next = this.toProseMirrorDoc(schema);
+      const start = pmDoc.content.findDiffStart(next.content);
+      if (start === null) return [];
+      const end = pmDoc.content.findDiffEnd(next.content)!;
+      const overlap = Math.max(0, start - Math.min(end.a, end.b));
+      return [
+        new ReplaceStep(
+          start,
+          end.a + overlap,
+          next.slice(start, end.b + overlap),
+        ),
+      ];
+    }
     return this.changesToSteps(changes, schema, pmDoc);
   }
 
+  private collectBatches(
+    clientMap: ClientMap,
+    known: Map<string, Item>,
+  ): AnyItemJSON[][] {
+    const queue: AnyItemJSON[][] = [];
+    const ready = new Set<string>();
+    for (const json of Object.values(clientMap).flat()) {
+      const existing = known.get(itemIdKey(json.id));
+      if (existing && (!json.deleted || existing.deleted)) continue;
+      if (!json.structure || existing) {
+        queue.push([json]);
+        continue;
+      }
+      const key = structureKey(json.structure);
+      const parts = this.fragments.get(key) ?? new Map<number, AnyItemJSON>();
+      this.fragments.set(key, parts);
+      if (!parts.get(json.id.clock)?.deleted) parts.set(json.id.clock, json);
+      if (
+        parts.size ===
+        json.structure.endClock - json.structure.startClock + 1
+      ) {
+        ready.add(key);
+      }
+    }
+
+    for (const key of ready) {
+      const parts = this.fragments.get(key)!;
+      queue.push([...parts.values()].sort((a, b) => a.id.clock - b.id.clock));
+    }
+    return queue;
+  }
+
   private missingDependency(
-    item: AnyItemJSON,
+    batch: AnyItemJSON[],
     known: Map<string, Item>,
   ): string | undefined {
-    for (const id of [item.originalLeft, item.originalRight]) {
-      if (!id) continue;
-      // Detached neighbors can point at each other. A later local clock
-      // cannot have been a prerequisite when this item was created.
-      if (id.client === item.id.client && id.clock > item.id.clock) continue;
-      const key = itemIdKey(id);
-      if (!known.has(key)) return key;
+    for (const item of batch) {
+      const refs = [item.originalLeft, item.originalRight];
+      if (item.type === 'setAttr') refs.push(item.target);
+      for (const id of refs) {
+        if (!id) continue;
+        // A later local neighbor cannot have been a prerequisite at creation.
+        if (id.client === item.id.client && id.clock > item.id.clock) continue;
+        if (
+          item.structure &&
+          id.client === item.structure.client &&
+          id.clock >= item.structure.startClock &&
+          id.clock <= item.structure.endClock
+        )
+          continue;
+        const key = itemIdKey(id);
+        if (!known.has(key)) return key;
+      }
     }
-    if (item.type === 'setAttr') {
-      const target = itemIdKey(item.target);
-      if (!known.has(target)) return target;
+  }
+
+  private resolveStructures(known: Map<string, Item>, schema: Schema): boolean {
+    // Recompute from all complete edits, including earlier losing edits.
+    // Each opening represents a pair. The two ends always change together.
+    interface Replacement {
+      first: Item;
+      removed: OpeningTagItem[];
+      added: OpeningTagItem[];
+      deletedText: boolean;
+      insertedText: boolean;
+    }
+    const groups = new Map<string, Replacement>();
+    const tags: OpeningTagItem[] = [];
+    for (let item = this.head; item; item = item.right) {
+      if (item instanceof OpeningTagItem) tags.push(item);
+      if (!item.structure) continue;
+      const key = structureKey(item.structure);
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          first: known.get(key)!,
+          removed: [],
+          added: [],
+          deletedText: false,
+          insertedText: false,
+        };
+        groups.set(key, group);
+      }
+      if (item instanceof OpeningTagItem) group.added.push(item);
+      if (item instanceof TextItem) group.insertedText = true;
+      if (item instanceof SetAttrItem && item.key === 'deleted') {
+        const target = known.get(itemIdKey(item.target));
+        if (target instanceof OpeningTagItem) group.removed.push(target);
+        if (target instanceof TextItem) group.deletedText = true;
+      }
+    }
+
+    const deleted = new Set<OpeningTagItem>();
+    const replacements: Replacement[] = [];
+    const removed = new Set(
+      [...groups.values()].flatMap((group) => group.removed),
+    );
+    if (!removed.size) return false;
+    const occupied = new Map<OpeningTagItem, OpeningTagItem>();
+    for (const group of groups.values()) {
+      if (!group.removed.length) {
+        // A block inserted or wrapped at a paragraph boundary needs that
+        // boundary. A concurrent join across it would nest or cross blocks.
+        for (const open of group.added) {
+          if (removed.has(open)) continue;
+          for (const tag of [open, known.get(itemIdKey(open.targetId!))!]) {
+            const left =
+              tag.originalLeft && known.get(itemIdKey(tag.originalLeft));
+            const right =
+              tag.originalRight && known.get(itemIdKey(tag.originalRight));
+            if (
+              left instanceof ClosingTagItem &&
+              right instanceof OpeningTagItem
+            ) {
+              occupied.set(
+                known.get(itemIdKey(left.targetId!)) as OpeningTagItem,
+                right,
+              );
+            }
+          }
+        }
+      } else if (group.added.length) {
+        replacements.push(group);
+      } else {
+        for (const open of group.removed) deleted.add(open);
+      }
+    }
+
+    const containsText = (open: OpeningTagItem) => {
+      const close = known.get(itemIdKey(open.targetId!));
+      for (let item = open.right; item && item !== close; item = item.right) {
+        if (
+          !item.deleted &&
+          (item instanceof TextItem ||
+            (item instanceof NodeItem && schema.nodes[item.tagName]?.isInline))
+        )
+          return true;
+      }
+      return false;
+    };
+    const claimed = new Set<OpeningTagItem>();
+    const rejected = new Set<OpeningTagItem>();
+    // Clearing the only paragraph inserts an empty block to satisfy the schema.
+    const clears = (group: Replacement) =>
+      !group.insertedText &&
+      group.added.length === 1 &&
+      group.removed.length === 1 &&
+      group.added[0].tagName === group.removed[0].tagName &&
+      (group.deletedText || !containsText(group.removed[0]));
+    replacements.sort(
+      (a, b) =>
+        Number(clears(b)) - Number(clears(a)) ||
+        (a.first.lessThan(b.first) ? -1 : 1),
+    );
+    for (const group of replacements) {
+      // A join can still cover a surviving paragraph. A split of a deleted
+      // paragraph cannot create empty blocks.
+      if (
+        group.removed.some((open) => {
+          const next = occupied.get(open);
+          return claimed.has(open) || (next && group.removed.includes(next));
+        })
+      ) {
+        for (const open of group.added) rejected.add(open);
+        continue;
+      }
+      for (const open of group.removed) claimed.add(open);
+      if (group.removed.every((open) => deleted.has(open))) {
+        for (const open of group.added) {
+          if (!containsText(open)) rejected.add(open);
+        }
+      }
+    }
+    // Descendants of a losing replacement cannot bring its structure back.
+    let previousSize = 0;
+    while (previousSize !== rejected.size) {
+      previousSize = rejected.size;
+      for (const group of replacements) {
+        if (group.removed.some((open) => rejected.has(open))) {
+          for (const open of group.added) rejected.add(open);
+        }
+      }
+    }
+
+    const hidden = new Set([...claimed, ...rejected]);
+    for (const open of deleted) {
+      // Keep the entire original pair if it is the only container for
+      // concurrently inserted text. Text deletions remain independent.
+      if (!schema.nodes[open.tagName]?.isTextblock || !containsText(open))
+        hidden.add(open);
+    }
+
+    this.keepRequiredBlocks(known, schema, hidden, deleted, tags);
+    let changed = false;
+    for (const open of tags) {
+      const close = known.get(itemIdKey(open.targetId!))!;
+      const hide = hidden.has(open);
+      if (open.deleted !== hide || close.deleted !== hide) changed = true;
+      open.deleted = close.deleted = hide;
+    }
+    return changed;
+  }
+
+  private keepRequiredBlocks(
+    known: Map<string, Item>,
+    schema: Schema,
+    hidden: Set<OpeningTagItem>,
+    deleted: Set<OpeningTagItem>,
+    tags: OpeningTagItem[],
+  ): void {
+    // A concurrent deletion may remove the last child of a wrapper, or
+    // remove all blocks from the document. Respect the schema at both levels.
+    const stack: { open: OpeningTagItem; content: boolean }[] = [];
+    let hasBlock = false;
+    for (let item = this.head; item; item = item.right) {
+      const parent = stack.at(-1);
+      if (item instanceof OpeningTagItem && !hidden.has(item)) {
+        if (parent && schema.nodes[parent.open.tagName]?.isTextblock) {
+          // A block inserted at a losing split is now inside the winning
+          // paragraph. Keep its text without nesting two text blocks.
+          hidden.add(item);
+        } else {
+          stack.push({ open: item, content: false });
+        }
+      } else if (item instanceof ClosingTagItem) {
+        if (
+          !parent ||
+          !item.targetId ||
+          parent.open !== known.get(itemIdKey(item.targetId))
+        )
+          continue;
+        stack.pop();
+        if (
+          !parent.content &&
+          !schema.nodes[parent.open.tagName].contentMatch.validEnd
+        ) {
+          hidden.add(parent.open);
+          continue;
+        }
+        if (stack.length) stack[stack.length - 1].content = true;
+        else hasBlock = true;
+      } else if (item instanceof NodeItem && !item.deleted) {
+        if (parent) parent.content = true;
+        else hasBlock = true;
+      }
+    }
+    if (!hasBlock && !schema.topNodeType.contentMatch.validEnd) {
+      const fallback = tags.find(
+        (open) => deleted.has(open) && schema.nodes[open.tagName]?.isTextblock,
+      );
+      if (fallback) hidden.delete(fallback);
     }
   }
 

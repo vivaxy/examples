@@ -2,6 +2,7 @@ import { Fragment, Slice } from 'prosemirror-model';
 import type { Node, Mark, Schema } from 'prosemirror-model';
 import type {
   ItemID,
+  StructureChange,
   AnyItemJSON,
   TextItemJSON,
   OpeningTagItemJSON,
@@ -63,6 +64,7 @@ export class Item {
   originalLeft: ItemID | null;
   originalRight: ItemID | null;
   deleted: boolean;
+  structure?: StructureChange;
 
   constructor() {
     this.id = null;
@@ -147,6 +149,30 @@ export class Item {
     return doc !== undefined && doc.head === this;
   }
 
+  // At one gap, finish the preceding replacement before starting the next.
+  // A deletion beside its target anchors all subsequent tags in that run.
+  private gapOrder(): number {
+    if (
+      this.structure &&
+      this instanceof SetAttrItem &&
+      this.key === 'deleted'
+    ) {
+      if (itemIdsEqual(this.target, this.originalLeft)) return -2;
+      if (itemIdsEqual(this.target, this.originalRight)) return 1;
+    }
+    return this.structure && this instanceof ClosingTagItem ? -1 : 0;
+  }
+
+  private precedesAtGap(other: Item): boolean {
+    const order = this.gapOrder() - other.gapOrder();
+    if (order) return order < 0;
+    // Concurrent wrappers close in reverse opening order.
+    if (this instanceof ClosingTagItem && other instanceof ClosingTagItem) {
+      return other.lessThan(this);
+    }
+    return this.lessThan(other);
+  }
+
   putIntoDocument(doc: Document): ItemChange | undefined {
     const foundPos = doc.findItemById(this.id);
     if (foundPos) {
@@ -177,7 +203,7 @@ export class Item {
 
       const offset = scanned.size + 1;
       if (itemIdsEqual(next.originalLeft, this.originalLeft)) {
-        if (next.lessThan(this)) {
+        if (next.precedesAtGap(this)) {
           prefixLength = offset;
         } else if (itemIdsEqual(next.originalRight, this.originalRight)) {
           break;
@@ -222,6 +248,7 @@ export class Item {
     if (this.deleted) {
       json.deleted = true;
     }
+    if (this.structure) json.structure = this.structure;
     return json as AnyItemJSON;
   }
 
@@ -230,6 +257,7 @@ export class Item {
       client: json.id.client,
       clock: json.id.clock,
     };
+    item.structure = json.structure;
     if (json.originalLeft) {
       item.originalLeft = {
         client: json.originalLeft.client,
@@ -409,59 +437,6 @@ export class OpeningTagItem extends Item {
     position.paths.push(this);
   }
 
-  replaceWithClosingTagItem(
-    doc: Document,
-    closingTagItem: ClosingTagItem,
-  ): void {
-    // Store neighbors before deletion
-    const left = this.left;
-    const right = this.right;
-
-    this.delete();
-    const newOpeningTagItem = new OpeningTagItem(this.tagName, this.attrs);
-    newOpeningTagItem.integrateInner(doc, left, right);
-
-    // Insert the new tag into the linked list at the same position
-    newOpeningTagItem.left = left;
-    newOpeningTagItem.right = right;
-    if (left) {
-      left.right = newOpeningTagItem;
-    } else if (doc.head === this) {
-      doc.head = newOpeningTagItem;
-    }
-    if (right) {
-      right.left = newOpeningTagItem;
-    }
-
-    if (!closingTagItem.id) {
-      throw new Error('ClosingTagItem must be integrated before pairing');
-    }
-    if (!newOpeningTagItem.id) {
-      throw new Error('NewOpeningTagItem must be integrated before pairing');
-    }
-
-    // Use SetAttrItem to update bidirectional references
-    // Creates {newOpening}.targetId={closing} and {closing}.targetId={newOpening}
-    const $pos = new Position(doc);
-    while ($pos.right) {
-      $pos.forward();
-    }
-
-    const setAttrItem1 = new SetAttrItem(
-      newOpeningTagItem.id,
-      'targetId',
-      closingTagItem.id,
-    );
-    setAttrItem1.integrate($pos);
-
-    const setAttrItem2 = new SetAttrItem(
-      closingTagItem.id,
-      'targetId',
-      newOpeningTagItem.id,
-    );
-    setAttrItem2.integrate($pos);
-  }
-
   getClosingTagItem(doc: Document): ClosingTagItem | null {
     if (!this.targetId) return null;
     const pos = doc.findItemById(this.targetId);
@@ -506,71 +481,19 @@ export class ClosingTagItem extends Item {
   }
 
   integrate(position: Position): void {
+    const opening = position.paths.at(-1);
+    if (
+      !opening?.id ||
+      opening.targetId ||
+      this.targetId ||
+      opening.tagName !== this.tagName
+    ) {
+      throw new Error('Expected a matching unpaired opening tag');
+    }
+    position.paths.pop();
     super.integrate(position);
-    console.assert(position.paths.length > 0);
-    const openingTagItem = position.paths.pop()!;
-    if (!this.id || !openingTagItem.id) {
-      throw new Error('Both tags must be integrated before pairing');
-    }
-    // Only pair with non-deleted opening tags
-    // Deleted tags will be handled by updatePairedTagsAfterReplace
-    if (!openingTagItem.deleted) {
-      this.targetId = openingTagItem.id;
-      openingTagItem.targetId = this.id;
-    }
-  }
-
-  replaceWithOpeningTagItem(
-    doc: Document,
-    openingTagItem: OpeningTagItem,
-  ): void {
-    // Store neighbors before deletion
-    const left = this.left;
-    const right = this.right;
-
-    this.delete();
-    const newClosingTagItem = new ClosingTagItem(this.tagName);
-    newClosingTagItem.integrateInner(doc, left, right);
-
-    // Insert the new tag into the linked list at the same position
-    newClosingTagItem.left = left;
-    newClosingTagItem.right = right;
-    if (left) {
-      left.right = newClosingTagItem;
-    } else if (doc.head === this) {
-      doc.head = newClosingTagItem;
-    }
-    if (right) {
-      right.left = newClosingTagItem;
-    }
-
-    if (!openingTagItem.id) {
-      throw new Error('OpeningTagItem must be integrated before pairing');
-    }
-    if (!newClosingTagItem.id) {
-      throw new Error('NewClosingTagItem must be integrated before pairing');
-    }
-
-    // Use SetAttrItem to update bidirectional references
-    // Creates {newClosing}.targetId={opening} and {opening}.targetId={newClosing}
-    const $pos = new Position(doc);
-    while ($pos.right) {
-      $pos.forward();
-    }
-
-    const setAttrItem1 = new SetAttrItem(
-      newClosingTagItem.id,
-      'targetId',
-      openingTagItem.id,
-    );
-    setAttrItem1.integrate($pos);
-
-    const setAttrItem2 = new SetAttrItem(
-      openingTagItem.id,
-      'targetId',
-      newClosingTagItem.id,
-    );
-    setAttrItem2.integrate($pos);
+    this.targetId = opening.id;
+    opening.targetId = this.id;
   }
 
   getOpeningTagItem(doc: Document): OpeningTagItem | null {
@@ -627,7 +550,7 @@ export class NodeItem extends Item {
  * Examples:
  *  - {client1:5}.deleted=true - Marks item {client1:5} as deleted
  *  - {client1:3}.attrs={level:2} - Sets attrs of item {client1:3}
- *  - {client2:10}.targetId={client3:15} - Updates paired tag reference
+ *  - {client2:10}.targetId={client3:15} - Legacy reference for an unpaired tag
  *
  * Valid keys: 'deleted' | 'attrs' | 'targetId'
  */
@@ -657,11 +580,12 @@ export class SetAttrItem extends Item {
         }
         break;
       case 'targetId':
+        // Legacy updates must never redirect an established pair.
         if (
           targetItem instanceof OpeningTagItem ||
           targetItem instanceof ClosingTagItem
         ) {
-          targetItem.targetId = this.value as ItemID;
+          targetItem.targetId ??= this.value as ItemID;
         }
         break;
     }

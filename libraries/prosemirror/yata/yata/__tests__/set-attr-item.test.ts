@@ -266,7 +266,7 @@ describe('SetAttrItem - Setting node attributes', function () {
 });
 
 describe('SetAttrItem - Setting targetId (paired tags)', function () {
-  test('SetAttrItem sets targetId on OpeningTagItem', function () {
+  test('SetAttrItem cannot redirect a paired OpeningTagItem', function () {
     // Arrange
     const doc = createDocWithParagraph('hi', 'client1');
     const items = doc.toArray();
@@ -281,10 +281,10 @@ describe('SetAttrItem - Setting targetId (paired tags)', function () {
     setAttrItem.integrate(pos);
 
     // Assert
-    expect(openingTag.targetId).toEqual(newTargetId);
+    expect(openingTag.targetId).toEqual(items[3].id);
   });
 
-  test('SetAttrItem sets targetId on ClosingTagItem', function () {
+  test('SetAttrItem cannot redirect a paired ClosingTagItem', function () {
     // Arrange
     const doc = createDocWithParagraph('hi', 'client1');
     const items = doc.toArray();
@@ -299,7 +299,7 @@ describe('SetAttrItem - Setting targetId (paired tags)', function () {
     setAttrItem.integrate(pos);
 
     // Assert
-    expect(closingTag.targetId).toEqual(newTargetId);
+    expect(closingTag.targetId).toEqual(items[0].id);
   });
 });
 

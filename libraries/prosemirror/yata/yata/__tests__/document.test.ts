@@ -58,8 +58,7 @@ describe('applyStep', function () {
       ),
     );
     expect(doc.toHTMLString()).toBe('<paragraph>2</paragraph>');
-    // 9 items: opening paragraph, '2', closing paragraph, 2 SetAttrItems for deleted items,
-    // 2 deleted items (text '1' and old closing), and 2 SetAttrItems for targetId updates
+    // Three original items, three deletions and three replacements.
     expect(doc.toArray().length).toBe(9);
   });
 
@@ -526,107 +525,63 @@ describe('applyItems - step generation', function () {
     // Sync to doc2 - this should generate steps with correct open depths
     const steps = doc2.applyItems(doc1.toItems(), schema);
 
-    // Assert: Should create a delete step with openStart=1, openEnd=1
+    // Assert - The deleted boundaries are in the old document. The
+    // replacement is empty and must map the two removed positions to zero.
     expect(steps.length).toBe(1);
-    expect(steps[0]).toBeInstanceOf(ReplaceStep);
-    const step = steps[0] as ReplaceStep;
+    const [step] = steps;
+    expect(step).toBeInstanceOf(ReplaceStep);
     expect(step.from).toBe(2);
     expect(step.to).toBe(4);
-    expect(step.slice.openStart).toBe(1);
-    expect(step.slice.openEnd).toBe(1);
-
-    // Verify the step can be applied to a ProseMirror document
-    // This would throw "Inconsistent open depths" if the depths were wrong
-    expect(() => {
-      const pmDoc = schema.node('doc', null, [
-        schema.node('paragraph', null, [schema.text('1')]),
-        schema.node('paragraph', null, [schema.text('2')]),
-      ]);
-      step.apply(pmDoc);
-    }).not.toThrow();
+    expect(step.slice).toEqual(Slice.empty);
+    expect(step.getMap().map(5)).toBe(3);
+    const pmDoc = schema.node('doc', null, [
+      schema.node('paragraph', null, [schema.text('1')]),
+      schema.node('paragraph', null, [schema.text('2')]),
+    ]);
+    expect(step.apply(pmDoc).doc?.eq(doc1.toProseMirrorDoc(schema))).toBe(true);
   });
 });
 
-describe('replaceWith methods and paired tags', function () {
-  test('updatePairedTagsAfterReplace uses replaceWithClosingTagItem and creates SetAttrItems', function () {
-    // Arrange - This test uses ReplaceStep which actually triggers the scenario
-    const doc = new Document('client1');
+describe('paired tag replacement', () => {
+  test.each([true, false])(
+    'replaces both endpoints when replacing the closing tag: %s',
+    (closing) => {
+      // Arrange
+      const doc = Document.fromNodes(
+        Fragment.from(schema.node('paragraph', null, schema.text('1'))),
+      );
+      const [open, text, close] = doc.toArray();
+      const content = Fragment.from(
+        schema.node('paragraph', null, schema.text('2')),
+      );
 
-    // Create <p>1</p>
-    doc.replaceItems(0, 0, [
-      new OpeningTagItem('paragraph', null),
-      new TextItem('1'),
-      new ClosingTagItem('paragraph'),
-    ]);
+      // Act
+      doc.applyStep(
+        closing
+          ? new ReplaceStep(1, 3, new Slice(content, 1, 0))
+          : new ReplaceStep(0, 2, new Slice(content, 0, 1)),
+      );
 
-    const initialItems = doc.toArray();
-    const initialOpening = initialItems[0] as OpeningTagItem;
-    const initialClosing = initialItems[2] as ClosingTagItem;
-
-    expect(initialOpening.targetId).toEqual(initialClosing.id);
-    const initialCount = initialItems.length;
-
-    // Act - Replace content, which creates a new closing tag that matches old opening
-    // This triggers replaceWithClosingTagItem in updatePairedTagsAfterReplace
-    doc.applyStep(
-      new ReplaceStep(
-        1,
-        3,
-        new Slice(
-          Fragment.from([schema.node('paragraph', null, [schema.text('2')])]),
-          1,
-          0,
-        ),
-      ),
-    );
-
-    // Assert
-    const allItems = doc.toArray();
-    // Original items + new text + new closing + 2 SetAttrItems for deletions + 2 SetAttrItems for tag pairing
-    expect(allItems.length).toBe(9);
-
-    // Count SetAttrItems
-    const setAttrItems = allItems.filter((item) => item instanceof SetAttrItem);
-    expect(setAttrItems.length).toBe(4); // 2 for deletions + 2 for targetId updates
-
-    // Check that old opening tag was replaced (deleted)
-    expect(initialOpening.deleted).toBe(true);
-  });
-
-  test('SetAttrItems are created at end of document during tag pairing', function () {
-    // Arrange
-    const doc = new Document('client1');
-    doc.replaceItems(0, 0, [
-      new OpeningTagItem('paragraph', null),
-      new TextItem('1'),
-      new ClosingTagItem('paragraph'),
-    ]);
-
-    // Act - Replace which creates SetAttrItems
-    doc.applyStep(
-      new ReplaceStep(
-        1,
-        3,
-        new Slice(
-          Fragment.from([schema.node('paragraph', null, [schema.text('2')])]),
-          1,
-          0,
-        ),
-      ),
-    );
-
-    // Assert - Check that SetAttrItems exist and are towards the end
-    const allItems = doc.toArray();
-    const setAttrItems = allItems.filter((item) => item instanceof SetAttrItem);
-
-    // Should have 4 SetAttrItems: 2 for deletions, 2 for targetId pairing
-    expect(setAttrItems.length).toBe(4);
-
-    // The last 2 should be targetId SetAttrItems
-    const lastTwo = allItems.slice(-2);
-    expect(lastTwo[0]).toBeInstanceOf(SetAttrItem);
-    expect(lastTwo[1]).toBeInstanceOf(SetAttrItem);
-    expect((lastTwo[0] as SetAttrItem).key).toBe('targetId');
-    expect((lastTwo[1] as SetAttrItem).key).toBe('targetId');
-  });
+      // Assert
+      expect(doc.toHTMLString()).toBe('<paragraph>2</paragraph>');
+      for (const item of [open, text, close]) {
+        expect(doc.findItemById(item.id)?.right).toBe(item);
+        expect(item.deleted).toBe(true);
+        expect(
+          doc.findSetAttrItemsByTarget(item.id!).map((attr) => attr.key),
+        ).toEqual(['deleted']);
+      }
+      expect((open as OpeningTagItem).targetId).toEqual(close.id);
+      expect((close as ClosingTagItem).targetId).toEqual(open.id);
+      const visible = doc
+        .toArray()
+        .filter((item) => !item.deleted && !(item instanceof SetAttrItem));
+      expect((visible[0] as OpeningTagItem).getClosingTagItem(doc)).toBe(
+        visible[2],
+      );
+      expect((visible[2] as ClosingTagItem).getOpeningTagItem(doc)).toBe(
+        visible[0],
+      );
+    },
+  );
 });

@@ -12,7 +12,6 @@ import {
   NodeItem,
   sliceToItems,
   Item,
-  SetAttrItem,
 } from '../item.js';
 import { Document, Position } from '../document.js';
 import {
@@ -1086,59 +1085,23 @@ describe('Item.isIntegrated()', () => {
   });
 });
 
-describe('OpeningTagItem.replaceWithClosingTagItem', function () {
-  test('replaces opening tag with new opening tag and creates SetAttrItems', function () {
-    // Arrange - Use ReplaceStep to create the scenario
+describe('immutable tag pairs', function () {
+  test('a second closing tag cannot redirect a paired opening tag', function () {
+    // Arrange
     const doc = createEmptyDoc('client1');
+    const opening = new OpeningTagItem('paragraph', null);
+    const closing = new ClosingTagItem('paragraph');
+    doc.replaceItems(0, 0, [opening, closing]);
+    const pos = doc.resolvePosition(1);
 
-    doc.replaceItems(0, 0, [
-      new OpeningTagItem('paragraph', null),
-      new TextItem('1'),
-      new ClosingTagItem('paragraph'),
-    ]);
-
-    const initialItems = doc.toArray();
-    const initialOpening = initialItems[0] as OpeningTagItem;
-    const initialClosing = initialItems[2] as ClosingTagItem;
-
-    expect(initialOpening.targetId).toEqual(initialClosing.id);
-    const initialCount = initialItems.length;
-
-    // Act - Replace content, which triggers replaceWithClosingTagItem
-    doc.applyStep(
-      new ReplaceStep(
-        1,
-        3,
-        new Slice(
-          Fragment.from([schema.node('paragraph', null, [schema.text('2')])]),
-          1,
-          0,
-        ),
-      ),
-    );
+    // Act
+    const insert = () => new ClosingTagItem('paragraph').integrate(pos);
 
     // Assert
-    const allItems = doc.toArray();
-
-    // Should have 9 items: 3 original + 2 new + 2 SetAttrItems for deletions + 2 SetAttrItems for pairing
-    expect(allItems.length).toBe(9);
-
-    // Old opening tag should be deleted
-    expect(initialOpening.deleted).toBe(true);
-
-    // Check that SetAttrItems were created for pairing
-    const setAttrItems = allItems.filter(
-      (item) =>
-        item instanceof SetAttrItem &&
-        (item as SetAttrItem).key === 'targetId',
-    );
-    expect(setAttrItems.length).toBe(2);
-
-    // Verify replacement happened (new non-deleted opening tag exists)
-    const nonDeletedOpenings = allItems.filter(
-      (item) => item instanceof OpeningTagItem && !item.deleted,
-    );
-    expect(nonDeletedOpenings.length).toBe(1);
+    expect(insert).toThrow('Expected a matching unpaired opening tag');
+    expect(opening.targetId).toEqual(closing.id);
+    expect(closing.targetId).toEqual(opening.id);
+    expect(doc.toArray()).toHaveLength(2);
   });
 
   test('new opening tag has same tagName and attrs as old one', function () {
@@ -1153,14 +1116,16 @@ describe('OpeningTagItem.replaceWithClosingTagItem', function () {
 
     const initialOpening = doc.toArray()[0] as OpeningTagItem;
 
-    // Act - Replace triggers replaceWithClosingTagItem
+    // Act - Replace the text and closing tag
     doc.applyStep(
       new ReplaceStep(
         1,
         3,
         new Slice(
           Fragment.from([
-            schema.node('heading', { level: 2, id: 'test' }, [schema.text('new')]),
+            schema.node('heading', { level: 2, id: 'test' }, [
+              schema.text('new'),
+            ]),
           ]),
           1,
           0,
@@ -1181,39 +1146,24 @@ describe('OpeningTagItem.replaceWithClosingTagItem', function () {
     expect(newOpeningTag.attrs).toEqual({ level: 2, id: 'test' });
   });
 
-  test('SetAttrItems are created at end of document', function () {
+  test('both old tags keep their original targets after serialization', function () {
     // Arrange
     const doc = createEmptyDoc('client1');
+    const opening = new OpeningTagItem('paragraph', null);
+    const closing = new ClosingTagItem('paragraph');
+    doc.replaceItems(0, 0, [opening, new TextItem('1'), closing]);
 
-    doc.replaceItems(0, 0, [
-      new OpeningTagItem('paragraph', null),
-      new TextItem('1'),
-      new ClosingTagItem('paragraph'),
-    ]);
+    // Act
+    doc.replaceItems(2, 3, [new ClosingTagItem('paragraph')]);
+    const snapshot = doc.toItems().client1;
 
-    // Act - Replace triggers replaceWithClosingTagItem
-    doc.applyStep(
-      new ReplaceStep(
-        1,
-        3,
-        new Slice(
-          Fragment.from([schema.node('paragraph', null, [schema.text('2')])]),
-          1,
-          0,
-        ),
-      ),
-    );
-
-    // Assert - Last 2 items should be targetId SetAttrItems
-    const allItems = doc.toArray();
-    const lastTwo = allItems.slice(-2);
-
-    expect(lastTwo[0]).toBeInstanceOf(SetAttrItem);
-    expect(lastTwo[1]).toBeInstanceOf(SetAttrItem);
-    expect((lastTwo[0] as SetAttrItem).key).toBe('targetId');
-    expect((lastTwo[1] as SetAttrItem).key).toBe('targetId');
+    // Assert
+    expect(snapshot[0]).toMatchObject({ closingTagItem: closing.id });
+    expect(snapshot[2]).toMatchObject({ openingTagItem: opening.id });
+    expect(
+      snapshot
+        .filter((item) => item.type === 'setAttr')
+        .map((item) => item.key),
+    ).toEqual(['deleted', 'deleted']);
   });
 });
-
-// Note: ClosingTagItem.replaceWithOpeningTagItem is tested indirectly through
-// document integration tests. It follows the same pattern as replaceWithClosingTagItem.
