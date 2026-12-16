@@ -1,9 +1,10 @@
 Document is a Yata Document, which contains items.
 
 A typical scenario:
-1. User edit a ProseMirror document, produce steps.
-2. Translate ProseMirror steps into items update.
-3. Broadcast items to other Document. Replace all ProseMirror nodes. Is there a better way?
+1. A local edit produces a ProseMirror transaction.
+2. `History.applyTransaction` applies its steps to the local `Document`.
+3. Send `Document.toItems()` to a peer. Dispatch the steps returned by
+   `Document.applyItems()` with `sync` set to `true`.
 
 An item represents:
 1. An opening tag.
@@ -42,6 +43,31 @@ replica can make the same choice.
   for the last empty block required by the schema.
 - A block inserted or wrapped at the boundary of a concurrent join needs the
   boundary to remain. An empty wrapper that requires a child disappears.
+
+## Local undo and redo
+
+Each editor owns a `History` with up to 100 local events. Adjacent insertions
+or consecutive deletions within 500 ms form one event. Switching from typing
+to deleting starts a new event. A new local edit clears redo. A remote sync
+neither enters the history nor clears redo. Reloading discards both stacks.
+
+Each event remembers the original items and the `deleted` values to write.
+Undo and redo append `SetAttrItem` records targeting those items directly.
+For example, if A types `AB` and B inserts `X` between them, A can undo to
+`X` and redo to `AXB`. The three text IDs stay the same.
+
+For each target, the write with the largest clock wins. A larger client ID
+breaks a tie. Receiving an item advances the local clock past its clock.
+If A and B both delete the same item and A then receives B's delete, A's
+undo writes `{a:5}.deleted=false` for an item with ID `{a:5}`. Both peers
+show it after sync. An older snapshot cannot hide it again. The wire format
+is unchanged, but both peers must implement this ordering and handle restores.
+
+Undo and redo send tag changes as a complete structural edit. If A splits
+`abcd` into `a|bcd` and B splits again into `a|b|cd`, undoing A joins only
+A's boundary. Both peers see `ab|cd`. The join creates a matched pair and
+keeps B's text and remaining boundary. The same schema and conflict rules
+as other structural edits apply.
 
 # Not TODO
 

@@ -1,21 +1,9 @@
-/**
- * Undo/Redo Test Suite for YATA CRDT
- *
- * Tests the integration of ProseMirror's undo/redo functionality with YATA's CRDT layer.
- * The undo/redo mechanism works by:
- * 1. ProseMirror history plugin creates inverse steps
- * 2. Inverse steps are dispatched as transactions
- * 3. YATA converts these steps to CRDT operations (SetAttrItem for deletions, new items for insertions)
- * 4. CRDT operations can be synchronized across clients
- */
-
 import { describe, test, expect } from 'vitest';
-import { EditorState } from 'prosemirror-state';
-import { history, undo, redo } from 'prosemirror-history';
+import { EditorState, type Transaction } from 'prosemirror-state';
 import { ReplaceStep } from 'prosemirror-transform';
 import { Slice, Fragment } from 'prosemirror-model';
 import schema from '../../example/schema.js';
-import { Document } from '../document.js';
+import { Document, History } from '../index.js';
 import {
   createDocWithParagraph,
   createDocWithParagraphs,
@@ -23,7 +11,8 @@ import {
   synchronizeDocs,
   assertConvergence,
 } from './helpers/test-helpers.js';
-import { TextItem, OpeningTagItem, ClosingTagItem } from '../item.js';
+import { TextItem, OpeningTagItem, ClosingTagItem, SetAttrItem } from '../item.js';
+import type { ClientMap, SetAttrItemJSON } from '../types.js';
 
 describe('Undo/Redo - Basic Operations', () => {
   test('undo text insertion', () => {
@@ -603,5 +592,378 @@ describe('Undo/Redo - Collaborative Scenarios', () => {
     assertConvergence([doc1, doc2]);
     expect(doc1.toHTMLString()).toContain('hello!');
     expect(doc1.toHTMLString()).not.toContain('world');
+  });
+});
+
+describe('Last write wins for deleted', () => {
+  test('a restore survives a stale tombstone and generates an insert step', () => {
+    // Arrange
+    const source = createDocWithParagraph('abc');
+    const target = source.toArray()[2];
+    const peer = new Document('peer');
+    peer.applyItems(source.toItems(), schema);
+    source.replaceItems(2, 3, []);
+    const stale = source.toItems();
+    peer.applyItems(stale, schema);
+    const before = peer.toProseMirrorDoc(schema);
+
+    // Act
+    new SetAttrItem(target.id!, 'deleted', false).integrate(
+      source.resolvePosition(2),
+    );
+    const steps = peer.applyItems(source.toItems(), schema);
+    const repeated = peer.applyItems(stale, schema);
+
+    // Assert
+    expect(steps).toHaveLength(1);
+    expect(steps[0].apply(before).doc?.textContent).toBe('abc');
+    expect(repeated).toEqual([]);
+    expect(peer.findItemById(target.id)?.right?.deleted).toBe(false);
+  });
+
+  test.each([true, false])(
+    'clock wins before client, reverse order = %s',
+    (reverse) => {
+      // Arrange
+      const doc = createDocWithParagraph('x');
+      const target = doc.toArray()[1];
+      const write = (
+        client: string,
+        clock: number,
+        value: boolean,
+      ): SetAttrItemJSON => ({
+        type: 'setAttr',
+        id: { client, clock },
+        target: target.id!,
+        key: 'deleted',
+        value,
+      });
+      const updates = [
+        write('z', 9, true),
+        write('a', 10, true),
+        write('b', 10, false),
+      ];
+
+      // Act
+      for (const item of reverse ? updates.reverse() : updates) {
+        doc.applyItems({ [item.id.client]: [item] }, schema);
+      }
+
+      // Assert
+      expect(target.deleted).toBe(false);
+      expect(doc.clock).toBe(11);
+    },
+  );
+});
+
+function editor(doc: Document) {
+  const history = new History(doc);
+  let state = EditorState.create({ schema, doc: doc.toProseMirrorDoc(schema) });
+  function dispatch(tr: Transaction) {
+    history.applyTransaction(tr);
+    state = state.apply(tr);
+    state.doc.check();
+    expect(state.doc.eq(doc.toProseMirrorDoc(schema))).toBe(true);
+  }
+  return {
+    doc,
+    get tr() {
+      return state.tr;
+    },
+    get content() {
+      return state.doc;
+    },
+    dispatch,
+    receive(items: ClientMap) {
+      const tr = state.tr.setMeta('sync', true);
+      for (const step of doc.applyItems(items, schema)) tr.step(step);
+      dispatch(tr);
+    },
+    undo: () => history.undo(state, dispatch),
+    redo: () => history.redo(state, dispatch),
+  };
+}
+
+function clients(...texts: string[]) {
+  const initial = Document.fromNodes(
+    Fragment.from(
+      texts.map((text) =>
+        schema.node('paragraph', null, text ? schema.text(text) : undefined),
+      ),
+    ),
+  );
+  return ['a', 'b'].map((id) => {
+    const doc = new Document(id);
+    doc.applyItems(initial.toItems(), schema);
+    return editor(doc);
+  });
+}
+
+function expectSynced(
+  a: ReturnType<typeof editor>,
+  b: ReturnType<typeof editor>,
+  ...texts: string[]
+) {
+  b.receive(a.doc.toItems());
+  a.receive(b.doc.toItems());
+  const fresh = new Document('fresh');
+  const snapshot: ClientMap = JSON.parse(JSON.stringify(a.doc.toItems()));
+  for (const item of Object.values(snapshot).flat().reverse()) {
+    fresh.applyItems({ [item.id.client]: [item] }, schema);
+  }
+  expect(a.content.eq(b.content)).toBe(true);
+  expect(a.content.eq(fresh.toProseMirrorDoc(schema))).toBe(true);
+  expect(a.content.childCount).toBe(texts.length);
+  texts.forEach((text, index) =>
+    expect(a.content.child(index).textContent).toBe(text),
+  );
+  expect(fresh.applyItems(snapshot, schema)).toEqual([]);
+}
+
+describe('Local YATA history', () => {
+  test('only local IDs are undone and redone around remote text', () => {
+    // Arrange
+    const [a, b] = clients('');
+    a.dispatch(a.tr.insertText('AB', 1));
+    b.receive(a.doc.toItems());
+    expect(b.undo()).toBe(false);
+    b.dispatch(b.tr.insertText('X', 2));
+    a.receive(b.doc.toItems());
+    const ids = a.doc
+      .toArray()
+      .filter((item) => item instanceof TextItem)
+      .map((item) => item.id);
+
+    // Act
+    expect(a.undo()).toBe(true);
+    expectSynced(a, b, 'X');
+    expect(a.redo()).toBe(true);
+    expectSynced(a, b, 'AXB');
+
+    // Assert
+    expect(
+      a.doc
+        .toArray()
+        .filter((item) => item instanceof TextItem)
+        .map((item) => item.id),
+    ).toEqual(ids);
+    expect(a.undo()).toBe(true);
+    expectSynced(a, b, 'X');
+    for (const item of a.doc.toArray()) {
+      if (item instanceof SetAttrItem) {
+        expect(item.key).toBe('deleted');
+        expect(a.doc.findItemById(item.target)?.right).toBeInstanceOf(TextItem);
+      }
+    }
+  });
+
+  test('undo writes false after seeing a concurrent delete, even with a higher remote clock', () => {
+    // Arrange
+    const [a, b] = clients('');
+    a.dispatch(a.tr.insertText('abc', 1).setTime(1000));
+    b.receive(a.doc.toItems());
+    const target = a.doc.toArray()[2];
+    a.dispatch(a.tr.delete(2, 3).setTime(1001));
+    b.dispatch(b.tr.insertText('123456', 4).delete(2, 3));
+    const stale = b.doc.toItems();
+    a.receive(stale);
+
+    // Act
+    a.undo();
+    a.receive(stale);
+
+    // Assert
+    expect(target.deleted).toBe(false);
+    expectSynced(a, b, 'abc123456');
+    a.redo();
+    expectSynced(a, b, 'ac123456');
+  });
+
+  test('remote edits preserve redo, a new local edit clears it', () => {
+    // Arrange
+    const [a, b] = clients('ab');
+    a.dispatch(a.tr.insertText('X', 2));
+    a.undo();
+
+    // Act
+    b.dispatch(b.tr.insertText('Y', 3));
+    a.receive(b.doc.toItems());
+
+    // Assert
+    expect(a.redo()).toBe(true);
+    expectSynced(a, b, 'aXbY');
+    a.undo();
+    a.dispatch(a.tr.insertText('Z', 2));
+    expect(a.redo()).toBe(false);
+    expectSynced(a, b, 'aZbY');
+  });
+
+  test('groups adjacent typing within 500 ms and keeps at most 100 events', () => {
+    // Arrange
+    const [a] = clients('');
+    a.dispatch(a.tr.insertText('A', 1).setTime(1000));
+    a.dispatch(a.tr.insertText('B', 2).setTime(1500));
+    a.dispatch(a.tr.insertText('C', 3).setTime(2001));
+
+    // Act
+    a.undo();
+    expect(a.content.textContent).toBe('AB');
+    a.undo();
+
+    // Assert
+    expect(a.content.textContent).toBe('');
+    expect(a.undo()).toBe(false);
+    for (let i = 0; i < 101; i++)
+      a.dispatch(a.tr.insertText('x', 1).setTime(3000 + i * 501));
+    for (let i = 0; i < 100; i++) expect(a.undo()).toBe(true);
+    expect(a.undo()).toBe(false);
+    expect(a.content.textContent).toBe('x');
+  });
+
+  test('undo a split without removing text added to the second paragraph', () => {
+    // Arrange
+    const [a, b] = clients('abc');
+    a.dispatch(a.tr.split(2));
+    b.receive(a.doc.toItems());
+    b.dispatch(b.tr.insertText('X', 4));
+    a.receive(b.doc.toItems());
+
+    // Act
+    a.undo();
+    expectSynced(a, b, 'aXbc');
+
+    // Assert
+    a.redo();
+    expectSynced(a, b, 'a', 'Xbc');
+  });
+
+  test('undo a winning split exposes the concurrent split', () => {
+    // Arrange
+    const [a, b] = clients('abc');
+    a.dispatch(a.tr.split(2));
+    b.dispatch(b.tr.split(3));
+    expectSynced(a, b, 'a', 'bc');
+
+    // Act
+    a.undo();
+    expectSynced(a, b, 'ab', 'c');
+
+    // Assert
+    a.redo();
+    expectSynced(a, b, 'a', 'bc');
+  });
+
+  test.each([
+    { local: 2, remote: 5, undo: ['ab', 'cd'], redo: ['a', 'b', 'cd'] },
+    { local: 4, remote: 2, undo: ['a', 'bcd'], redo: ['a', 'bc', 'd'] },
+    { local: 2, remote: 2, undo: ['a', 'bcd'], redo: ['a', '', 'bcd'] },
+  ])(
+    'undo the split at $local after a peer splits at $remote',
+    ({ local, remote, undo, redo }) => {
+      // Arrange
+      const [a, b] = clients('abcd');
+      a.dispatch(a.tr.split(local));
+      b.receive(a.doc.toItems());
+      b.dispatch(b.tr.split(remote));
+      a.receive(b.doc.toItems());
+
+      // Act
+      a.undo();
+      expectSynced(a, b, ...undo);
+
+      // Assert
+      a.redo();
+      expectSynced(a, b, ...redo);
+    },
+  );
+
+  test('redo a join after undo exposes a competing split', () => {
+    // Arrange
+    const [a, b] = clients('ab', 'cd');
+    a.dispatch(a.tr.join(4));
+    b.dispatch(b.tr.split(2));
+    expectSynced(a, b, 'abcd');
+
+    // Act
+    a.undo();
+    expectSynced(a, b, 'a', 'b', 'cd');
+
+    // Assert
+    a.redo();
+    expectSynced(a, b, 'abcd');
+  });
+
+  test('redo a wrapper restores the boundary required by the wrapper', () => {
+    // Arrange
+    const [a, b] = clients('ab', 'cd');
+    const tr = a.tr;
+    a.dispatch(
+      tr.wrap(tr.doc.resolve(1).blockRange()!, [
+        { type: schema.nodes.blockquote },
+      ]),
+    );
+    b.dispatch(b.tr.join(4));
+    b.receive(a.doc.toItems());
+    a.receive(b.doc.toItems());
+    const wrapped = a.content;
+
+    // Act
+    a.undo();
+    expectSynced(a, b, 'abcd');
+    a.redo();
+
+    // Assert
+    expectSynced(a, b, 'ab', 'cd');
+    expect(a.content.firstChild?.type).toBe(schema.nodes.blockquote);
+    expect(a.content.eq(wrapped)).toBe(true);
+  });
+
+  test('a split after undoing a paragraph deletion keeps the empty side', () => {
+    // Arrange
+    const [a, b] = clients('ab', 'cd');
+    a.dispatch(a.tr.delete(0, 4));
+    a.undo();
+
+    // Act
+    a.dispatch(a.tr.split(1));
+
+    // Assert
+    expectSynced(a, b, '', 'ab', 'cd');
+    expect(a.redo()).toBe(false);
+  });
+
+  test('undo of a shared deletion restores both tags and the original text', () => {
+    // Arrange
+    const [a, b] = clients('ab', 'cd');
+    a.dispatch(a.tr.delete(0, 4));
+    b.dispatch(b.tr.delete(0, 4));
+    expectSynced(a, b, 'cd');
+
+    // Act
+    a.undo();
+    expectSynced(a, b, 'ab', 'cd');
+
+    // Assert
+    a.redo();
+    expectSynced(a, b, 'cd');
+  });
+
+  test('a paragraph remains when a remote author still needs it', () => {
+    // Arrange
+    const [a, b] = clients('ab');
+    a.dispatch(
+      a.tr.insert(4, schema.node('paragraph', null, schema.text('Y'))),
+    );
+    b.receive(a.doc.toItems());
+    b.dispatch(b.tr.insertText('X', 6));
+    a.receive(b.doc.toItems());
+
+    // Act
+    a.undo();
+    expectSynced(a, b, 'ab', 'X');
+
+    // Assert
+    a.redo();
+    expectSynced(a, b, 'ab', 'YX');
   });
 });

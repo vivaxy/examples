@@ -89,6 +89,8 @@ export class Document {
   head: Item | null;
   client: string;
   clock: number;
+  // The winning write orders updates. Item.deleted is the visible state.
+  readonly deletionWrites = new Map<Item, SetAttrItem>();
   // Group fragments by clock before waiting for external neighbors and targets.
   private readonly fragments = new Map<string, Map<number, AnyItemJSON>>();
   private readonly waiting = new Map<string, Map<string, AnyItemJSON[]>>();
@@ -437,6 +439,8 @@ export class Document {
     const queue: AnyItemJSON[][] = [];
     const ready = new Set<string>();
     for (const json of Object.values(clientMap).flat()) {
+      // clock is the next unused local ID, even if this write must wait.
+      this.clock = Math.max(this.clock, json.id.clock + 1);
       const existing = known.get(itemIdKey(json.id));
       if (existing && (!json.deleted || existing.deleted)) continue;
       if (!json.structure || existing) {
@@ -492,12 +496,18 @@ export class Document {
     interface Replacement {
       first: Item;
       removed: OpeningTagItem[];
+      restored: OpeningTagItem[];
       added: OpeningTagItem[];
       deletedText: boolean;
       insertedText: boolean;
     }
     const groups = new Map<string, Replacement>();
     const tags: OpeningTagItem[] = [];
+    const writes: {
+      open: OpeningTagItem;
+      item: SetAttrItem;
+      group: Replacement;
+    }[] = [];
     for (let item = this.head; item; item = item.right) {
       if (item instanceof OpeningTagItem) tags.push(item);
       if (!item.structure) continue;
@@ -507,6 +517,7 @@ export class Document {
         group = {
           first: known.get(key)!,
           removed: [],
+          restored: [],
           added: [],
           deletedText: false,
           insertedText: false,
@@ -517,24 +528,39 @@ export class Document {
       if (item instanceof TextItem) group.insertedText = true;
       if (item instanceof SetAttrItem && item.key === 'deleted') {
         const target = known.get(itemIdKey(item.target));
-        if (target instanceof OpeningTagItem) group.removed.push(target);
-        if (target instanceof TextItem) group.deletedText = true;
+        if (target instanceof OpeningTagItem) {
+          writes.push({ open: target, item, group });
+          if (item.value) group.removed.push(target);
+          else group.restored.push(target);
+        }
+        if (target instanceof TextItem && item.value) group.deletedText = true;
       }
     }
 
+    if (!writes.length) return false;
+    // Replacing a pair also hides it, but it doesn't delete the whole block.
+    // A split after restoring a block must not revive its earlier deletion.
     const deleted = new Set<OpeningTagItem>();
+    for (const { open, item, group } of writes.sort((a, b) =>
+      a.item.compareVersion(b.item),
+    )) {
+      if (group.added.length || (group.removed.length && group.restored.length))
+        continue;
+      if (item.value && this.deletionWrites.get(open)?.value) deleted.add(open);
+      else deleted.delete(open);
+    }
     const replacements: Replacement[] = [];
-    const removed = new Set(
-      [...groups.values()].flatMap((group) => group.removed),
-    );
-    if (!removed.size) return false;
     const occupied = new Map<OpeningTagItem, OpeningTagItem>();
+    const rejected = new Set<OpeningTagItem>();
     for (const group of groups.values()) {
+      // A batch that switches pairs back on is replaying an earlier edit.
+      // It supplies visibility writes, not a new competing replacement.
+      if (group.restored.length) continue;
       if (!group.removed.length) {
         // A block inserted or wrapped at a paragraph boundary needs that
         // boundary. A concurrent join across it would nest or cross blocks.
         for (const open of group.added) {
-          if (removed.has(open)) continue;
+          if (this.deletionWrites.get(open)?.value) continue;
           for (const tag of [open, known.get(itemIdKey(open.targetId!))!]) {
             const left =
               tag.originalLeft && known.get(itemIdKey(tag.originalLeft));
@@ -552,9 +578,19 @@ export class Document {
           }
         }
       } else if (group.added.length) {
-        replacements.push(group);
-      } else {
-        for (const open of group.removed) deleted.add(open);
+        // Undo hides the new pairs and restores their source pairs together.
+        // Other edits competing for the same source can now win.
+        const reversed = group.added.some((open) => {
+          const write = this.deletionWrites.get(open);
+          if (!write?.value || !write.structure) return false;
+          const batch = groups.get(structureKey(write.structure))!;
+          return batch.restored.some((source) =>
+            group.removed.includes(source),
+          );
+        });
+        if (reversed) {
+          for (const open of group.added) rejected.add(open);
+        } else replacements.push(group);
       }
     }
 
@@ -571,7 +607,6 @@ export class Document {
       return false;
     };
     const claimed = new Set<OpeningTagItem>();
-    const rejected = new Set<OpeningTagItem>();
     // Clearing the only paragraph inserts an empty block to satisfy the schema.
     const clears = (group: Replacement) =>
       !group.insertedText &&

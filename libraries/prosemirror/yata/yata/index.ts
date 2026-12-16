@@ -1,4 +1,5 @@
 export { Document, Position } from './document.js';
+export { History } from './history.js';
 export {
   Item,
   TextItem,

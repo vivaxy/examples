@@ -176,9 +176,13 @@ export class Item {
   putIntoDocument(doc: Document): ItemChange | undefined {
     const foundPos = doc.findItemById(this.id);
     if (foundPos) {
-      // Item already exists in document - update deleted status if incoming item is deleted
-      // Deletions are permanent (tombstones), so once deleted, always deleted
-      if (this.deleted && foundPos.right && !foundPos.right.deleted) {
+      // An unversioned tombstone cannot override a later explicit restore.
+      if (
+        this.deleted &&
+        foundPos.right &&
+        !foundPos.right.deleted &&
+        !doc.deletionWrites.has(foundPos.right)
+      ) {
         foundPos.right.deleted = true;
         // Return delete change - foundPos.pos is the ProseMirror position
         return {
@@ -568,11 +572,25 @@ export class SetAttrItem extends Item {
     this.value = value;
   }
 
-  private applyToTarget(targetItem: Item): void {
+  // Visibility writes use logical time first. Insertions still use lessThan.
+  compareVersion(other: SetAttrItem): number {
+    const a = this.id!,
+      b = other.id!;
+    return (
+      a.clock - b.clock ||
+      (a.client < b.client ? -1 : a.client > b.client ? 1 : 0)
+    );
+  }
+
+  private applyToTarget(doc: Document, targetItem: Item): void {
     switch (this.key) {
-      case 'deleted':
+      case 'deleted': {
+        const previous = doc.deletionWrites.get(targetItem);
+        if (this.id && previous && this.compareVersion(previous) <= 0) return;
+        if (this.id) doc.deletionWrites.set(targetItem, this);
         targetItem.deleted = this.value as boolean;
         break;
+      }
       case 'attrs':
         if (
           targetItem instanceof OpeningTagItem ||
@@ -599,7 +617,7 @@ export class SetAttrItem extends Item {
     // After integrating this SetAttrItem, apply changes to the target
     const targetPos = position.doc.findItemById(this.target);
     if (targetPos && targetPos.right) {
-      this.applyToTarget(targetPos.right);
+      this.applyToTarget(position.doc, targetPos.right);
     }
   }
 
@@ -613,35 +631,18 @@ export class SetAttrItem extends Item {
     // Insert the SetAttrItem itself into the structure using base class logic
     const insertResult = super.putIntoDocument(doc);
 
-    // Find the target item and determine if applying changes generates a visible change
     const targetPos = doc.findItemById(this.target);
-    if (targetPos && targetPos.right) {
-      const targetItem = targetPos.right;
+    if (!targetPos?.right) return insertResult;
 
-      // Check if this SetAttrItem will cause a visible change
-      if (this.key === 'deleted' && this.value === true) {
-        // Setting deleted=true generates a delete change only if target wasn't already deleted
-        if (!targetItem.deleted) {
-          this.applyToTarget(targetItem);
-          return {
-            type: 'delete',
-            item: targetItem,
-            pmPosition: targetPos.pos,
-          };
-        }
-      } else {
-        // For other attribute changes (attrs, targetId), apply them but don't generate steps
-        // These changes don't directly affect ProseMirror document structure
-        this.applyToTarget(targetItem);
-      }
-
-      // Target exists but change doesn't produce a visible effect
-      return undefined;
-    }
-
-    // Target doesn't exist yet - return insert change for the SetAttrItem itself
-    // so it's tracked in the document and will apply when target arrives
-    return insertResult;
+    const item = targetPos.right;
+    const deleted = item.deleted;
+    this.applyToTarget(doc, item);
+    if (item.deleted === deleted) return;
+    return {
+      type: item.deleted ? 'delete' : 'insert',
+      item,
+      pmPosition: targetPos.pos,
+    };
   }
 
   toJSON(): SetAttrItemJSON {

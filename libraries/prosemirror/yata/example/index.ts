@@ -1,58 +1,68 @@
-import { EditorState, Transaction } from 'prosemirror-state';
+import { EditorState, type Command } from 'prosemirror-state';
 import { EditorView } from 'prosemirror-view';
-import { exampleSetup } from 'prosemirror-example-setup';
-import { undo, redo } from 'prosemirror-history';
-import { Step } from 'prosemirror-transform';
+import { buildMenuItems, exampleSetup } from 'prosemirror-example-setup';
+import { keymap } from 'prosemirror-keymap';
+import { MenuItem, redoItem, undoItem } from 'prosemirror-menu';
 import schema from './schema.js';
-import { Document } from '../yata/index.js';
+import { Document, History } from '../yata/index.js';
 
-const state1 = EditorState.create({
-  schema,
-  plugins: [
-    ...exampleSetup({
-      schema: schema,
-      history: true, // exampleSetup includes history plugin by default
+function historyItem(item: MenuItem, run: Command) {
+  return new MenuItem({ ...item.spec, run, enable: (state) => run(state) });
+}
+
+function createEditor(id: number, doc: Document) {
+  const history = new History(doc);
+  const { undo, redo } = history;
+  const menuContent = buildMenuItems(schema).fullMenu.map((group) =>
+    group.map((item) => {
+      if (item === undoItem) return historyItem(undoItem, undo);
+      if (item === redoItem) return historyItem(redoItem, redo);
+      return item;
     }),
-  ],
-});
+  );
+  const state = EditorState.create({
+    doc: doc.toProseMirrorDoc(schema),
+    plugins: [
+      keymap({ 'Mod-z': undo, 'Shift-Mod-z': redo, 'Mod-y': redo }),
+      ...exampleSetup({
+        schema,
+        history: false,
+        mapKeys: { 'Mod-z': false, 'Shift-Mod-z': false, 'Mod-y': false },
+        menuContent,
+      }),
+    ],
+  });
 
-const doc1 = Document.fromNodes(state1.doc.content);
-
-const view1 = new EditorView(document.querySelector('.editor[data-id="1"]'), {
-  state: state1,
-  dispatchTransaction(tr: Transaction) {
-    view1.updateState(view1.state.apply(tr));
-    if (!tr.getMeta('sync')) {
-      tr.steps.forEach(function (step: Step) {
-        doc1.applyStep(step);
+  const view = new EditorView(
+    document.querySelector(`.editor[data-id="${id}"]`),
+    {
+      state,
+      dispatchTransaction(tr) {
+        history.applyTransaction(tr);
+        view.updateState(view.state.apply(tr));
+      },
+    },
+  );
+  for (const [name, command] of Object.entries({ undo, redo })) {
+    document
+      .querySelector(`.${name}[data-id="${id}"]`)!
+      .addEventListener('click', () => {
+        command(view.state, view.dispatch);
+        view.focus();
       });
-    }
-  },
-});
+  }
+  return {
+    view,
+    undo: () => undo(view.state, view.dispatch),
+    redo: () => redo(view.state, view.dispatch),
+  };
+}
 
-const state2 = EditorState.create({
-  schema,
-  plugins: [
-    ...exampleSetup({
-      schema: schema,
-      history: true, // exampleSetup includes history plugin by default
-    }),
-  ],
-});
-
+const doc1 = Document.fromNodes(schema.topNodeType.createAndFill()!.content);
 const doc2 = new Document();
 doc2.applyItems(doc1.toItems(), schema);
-const view2 = new EditorView(document.querySelector('.editor[data-id="2"]'), {
-  state: state2,
-  dispatchTransaction(tr: Transaction) {
-    view2.updateState(view2.state.apply(tr));
-    if (!tr.getMeta('sync')) {
-      tr.steps.forEach(function (step: Step) {
-        doc2.applyStep(step);
-      });
-    }
-  },
-});
+const { view: view1, undo: undo1, redo: redo1 } = createEditor(1, doc1);
+const { view: view2, undo: undo2, redo: redo2 } = createEditor(2, doc2);
 
 document
   .querySelector('.sync[data-id="1"]')!
@@ -84,36 +94,6 @@ document
     console.log('sync doc2 to doc1', steps.length, 'steps');
   });
 
-// Undo/Redo button handlers for Editor 1
-document
-  .querySelector('.undo[data-id="1"]')!
-  .addEventListener('click', function () {
-    undo(view1.state, view1.dispatch);
-    view1.focus();
-  });
-
-document
-  .querySelector('.redo[data-id="1"]')!
-  .addEventListener('click', function () {
-    redo(view1.state, view1.dispatch);
-    view1.focus();
-  });
-
-// Undo/Redo button handlers for Editor 2
-document
-  .querySelector('.undo[data-id="2"]')!
-  .addEventListener('click', function () {
-    undo(view2.state, view2.dispatch);
-    view2.focus();
-  });
-
-document
-  .querySelector('.redo[data-id="2"]')!
-  .addEventListener('click', function () {
-    redo(view2.state, view2.dispatch);
-    view2.focus();
-  });
-
 // Expose to window for debugging
 declare global {
   interface Window {
@@ -128,13 +108,4 @@ declare global {
   }
 }
 
-window.view1 = view1;
-window.doc1 = doc1;
-window.view2 = view2;
-window.doc2 = doc2;
-
-// Editor-specific undo/redo functions for debugging
-window.undo1 = () => undo(view1.state, view1.dispatch);
-window.redo1 = () => redo(view1.state, view1.dispatch);
-window.undo2 = () => undo(view2.state, view2.dispatch);
-window.redo2 = () => redo(view2.state, view2.dispatch);
+Object.assign(window, { view1, doc1, view2, doc2, undo1, redo1, undo2, redo2 });
